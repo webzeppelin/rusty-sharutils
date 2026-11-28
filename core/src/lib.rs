@@ -920,4 +920,60 @@ mod tests {
         let ok_path = "a".repeat(100);
         assert!(validate_file_path(OsStr::new(&ok_path)).is_ok());
     }
+
+    #[test]
+    fn test_uuencode_and_base64_blocks_encode_short_inputs() {
+        let mut output = [0; 4];
+
+        assert_eq!(uuencode_block(b"A", &mut output), 4);
+        assert_eq!(&output, b"00``");
+        assert_eq!(uuencode_block(b"AB", &mut output), 4);
+        assert_eq!(&output, b"04(`");
+        assert_eq!(uuencode_block(b"Cat", &mut output), 4);
+        assert_eq!(&output, b"0V%T");
+
+        assert_eq!(base64_encode_block(b"A", &mut output), 4);
+        assert_eq!(&output, b"QQ==");
+        assert_eq!(base64_encode_block(b"AB", &mut output), 4);
+        assert_eq!(&output, b"QUI=");
+        assert_eq!(base64_encode_block(b"Cat", &mut output), 4);
+        assert_eq!(&output, b"Q2F0");
+    }
+
+    #[test]
+    fn test_encode_stream_line_boundaries_and_trailers() {
+        for length in [0, 1, 2, 3, 44, 45, 46] {
+            let input = vec![b'a'; length];
+
+            for use_base64 in [false, true] {
+                let mut encoded = Vec::new();
+                encode(&mut input.as_slice(), &mut encoded, use_base64).unwrap();
+                let encoded = String::from_utf8(encoded).unwrap();
+                let lines: Vec<&str> = encoded.lines().collect();
+                let expected_line_count = length.div_ceil(45);
+                assert_eq!(lines.len(), expected_line_count, "length {length}");
+
+                for (line_index, line) in lines.iter().enumerate() {
+                    let chunk_len = (length - line_index * 45).min(45);
+                    let expected_len = if use_base64 {
+                        4 * chunk_len.div_ceil(3)
+                    } else {
+                        1 + 4 * chunk_len.div_ceil(3)
+                    };
+                    assert_eq!(line.len(), expected_len, "length {length}");
+                }
+
+                let mut trailer = Vec::new();
+                write_uuencode_trailer(&mut trailer, use_base64).unwrap();
+                assert_eq!(
+                    trailer,
+                    if use_base64 {
+                        b"====\n".as_slice()
+                    } else {
+                        b"`\nend\n".as_slice()
+                    }
+                );
+            }
+        }
+    }
 }
