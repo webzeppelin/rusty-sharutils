@@ -330,3 +330,49 @@ fn decodes_gnu_streams_and_accepts_rust_streams() {
         }
     }
 }
+
+#[test]
+fn rust_and_gnu_decoders_produce_matching_stdout() {
+    if !require_gnu_tools() {
+        return;
+    }
+
+    let data: Vec<u8> = (0..=255).collect();
+    let args = [OsString::from("--output-file=-")];
+
+    for use_base64 in [false, true] {
+        let format = if use_base64 { "Base64" } else { "classic" };
+        let streams = [
+            ("GNU", gnu_uuencode(&data, use_base64, "decoded.bin")),
+            ("Rust", rust_uuencode(&data, use_base64, "decoded.bin")),
+        ];
+
+        for (producer, encoded) in streams {
+            let rust_decoded = rust_uudecode(&args, &encoded, None);
+            let gnu_decoded = run_with_stdin(OsStr::new("uudecode"), &args, &encoded, None);
+
+            assert!(
+                rust_decoded.status.success(),
+                "Rust uudecode failed on {producer} {format} input: {}",
+                String::from_utf8_lossy(&rust_decoded.stderr)
+            );
+            assert!(
+                gnu_decoded.status.success(),
+                "GNU uudecode failed on {producer} {format} input: {}",
+                String::from_utf8_lossy(&gnu_decoded.stderr)
+            );
+            assert_eq!(
+                rust_decoded.stdout, data,
+                "Rust uudecode stdout differed for {producer} {format} input"
+            );
+            assert_eq!(
+                gnu_decoded.stdout, data,
+                "GNU uudecode stdout differed for {producer} {format} input"
+            );
+            assert_eq!(
+                rust_decoded.stdout, gnu_decoded.stdout,
+                "uudecode stdout differed for {producer} {format} input"
+            );
+        }
+    }
+}
