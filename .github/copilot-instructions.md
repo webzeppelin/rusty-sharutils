@@ -65,7 +65,6 @@ This project is a self-contained, cross-platform Rust implementation of the GNU 
 - **Round-trip tests**: Implement custom property-like testing for encoding/decoding validation
 - **Compatibility tests**: Test against GNU sharutils output where applicable
 - **Error cases**: Test error handling and edge cases thoroughly
-- **Custom test harnesses**: Build specialized testing utilities using only standard library
 
 ### Test Organization
 - **Core tests**: Place in `core/src/lib.rs` and `core/tests/`
