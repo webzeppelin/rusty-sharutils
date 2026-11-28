@@ -142,27 +142,56 @@ fn decodes_classic_stdin_to_the_requested_file() {
 }
 
 #[test]
+fn decodes_explicit_stdin_marker_to_header_filename() {
+    let dir = TestDir::new();
+    let encoded = b"begin 640 explicit.bin\n#0V%T\n`\nend\n";
+
+    let output = rust_uudecode(&[OsString::from("-")], encoded, Some(dir.path()));
+
+    assert!(output.status.success());
+    assert_eq!(fs::read(dir.path().join("explicit.bin")).unwrap(), b"Cat");
+}
+
+#[test]
 fn decodes_base64_file_input_to_stdout() {
     let dir = TestDir::new();
     let input_path = dir.path().join("encoded.txt");
     fs::write(&input_path, b"begin-base64 644 payload.bin\nQ2F0\n====\n").unwrap();
 
+    for destination in ["-", "/dev/stdout"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_uudecode"))
+            .arg(format!("--output-file={destination}"))
+            .arg(&input_path)
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "uudecode failed for {destination}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            output.stdout, b"Cat",
+            "unexpected decoded stdout for {destination}"
+        );
+    }
+}
+
+#[test]
+fn config_option_notices_do_not_pollute_decoded_stdout() {
+    let dir = TestDir::new();
+    let input_path = dir.path().join("encoded.txt");
+    fs::write(&input_path, b"begin-base64 644 payload.bin\nQ2F0\n====\n").unwrap();
+
     let output = Command::new(env!("CARGO_BIN_EXE_uudecode"))
-        .arg("--output-file=-")
+        .args(["--output-file=-", "--save-opts=ignored"])
         .arg(&input_path)
         .output()
         .unwrap();
 
-    assert!(
-        output.status.success(),
-        "uudecode failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        output.stdout == b"Cat",
-        "expected decoded stdout `Cat`, got: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"Cat");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Would save current options"));
 }
 
 #[test]

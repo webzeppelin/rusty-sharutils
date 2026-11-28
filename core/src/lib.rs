@@ -3,6 +3,9 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::Path;
 
+/// Streaming decoder for traditional uuencode and GNU base64 archives.
+pub mod uudecode;
+
 /// Validation error for option values
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError {
@@ -31,7 +34,7 @@ pub struct OptionDefinition {
     pub flag: char,
     pub name: String,
     pub has_value: bool,
-    pub default_value: Option<OsString>,  // Used when option is specified but without value
+    pub default_value: Option<OsString>, // Used when option is specified but without value
     pub validator: Option<OptionValidator>,
     pub help_text: String,
 }
@@ -48,17 +51,17 @@ impl ParsedCommand {
     pub fn is_option_set(&self, name: &str) -> bool {
         self.options.contains_key(name)
     }
-    
+
     /// Returns the value associated with an option, or None if not set
     pub fn option_value(&self, name: &str) -> Option<&OsStr> {
         self.options.get(name).and_then(|v| v.as_deref())
     }
-    
+
     /// Returns the value for an option or its default value
     pub fn option_value_or_default<'a>(&'a self, name: &str, default: &'a OsStr) -> &'a OsStr {
         self.option_value(name).unwrap_or(default)
     }
-    
+
     /// Returns true if the option has an explicit value (not just present)
     pub fn has_option_value(&self, name: &str) -> bool {
         self.options.get(name).map_or(false, |v| v.is_some())
@@ -81,8 +84,12 @@ impl fmt::Display for ParseError {
             ParseError::ValidationError(e) => write!(f, "Validation error: {}", e),
             ParseError::UnknownOption(opt) => write!(f, "Unknown option: {}", opt),
             ParseError::MissingValue(opt) => write!(f, "Option '{}' requires a value", opt),
-            ParseError::InvalidFlagCombination(flags) => write!(f, "Invalid flag combination: {}", flags),
-            ParseError::DuplicateOption(opt) => write!(f, "Option '{}' specified multiple times", opt),
+            ParseError::InvalidFlagCombination(flags) => {
+                write!(f, "Invalid flag combination: {}", flags)
+            }
+            ParseError::DuplicateOption(opt) => {
+                write!(f, "Option '{}' specified multiple times", opt)
+            }
         }
     }
 }
@@ -114,20 +121,22 @@ pub fn standard_options() -> Vec<OptionDefinition> {
 /// Parses command line arguments according to the provided option definitions
 pub fn parse_command_line(
     option_definitions: &[OptionDefinition],
-    args: impl Iterator<Item = OsString>
+    args: impl Iterator<Item = OsString>,
 ) -> Result<ParsedCommand, ParseError> {
     let mut args = args.collect::<Vec<_>>();
-    
+
     if args.is_empty() {
-        return Err(ParseError::UnknownOption("No executable path provided".to_string()));
+        return Err(ParseError::UnknownOption(
+            "No executable path provided".to_string(),
+        ));
     }
-    
+
     let executable_path = args.remove(0);
-    
+
     // Build lookup tables
     let mut by_flag: HashMap<char, &OptionDefinition> = HashMap::new();
     let mut by_name: HashMap<&str, &OptionDefinition> = HashMap::new();
-    
+
     for def in option_definitions {
         if by_flag.insert(def.flag, def).is_some() {
             return Err(ParseError::DuplicateOption(format!("flag '{}'", def.flag)));
@@ -136,15 +145,15 @@ pub fn parse_command_line(
             return Err(ParseError::DuplicateOption(def.name.clone()));
         }
     }
-    
+
     let mut options: HashMap<String, Option<OsString>> = HashMap::new();
     let mut arguments: Vec<OsString> = Vec::new();
     let mut i = 0;
-    
+
     while i < args.len() {
         let arg = &args[i];
         let arg_str = arg.to_string_lossy();
-        
+
         if arg_str == "--" {
             // Everything after -- is arguments
             arguments.extend_from_slice(&args[i + 1..]);
@@ -152,18 +161,22 @@ pub fn parse_command_line(
         } else if arg_str.starts_with("--") {
             // Long option
             let (option_name, value) = if let Some(eq_pos) = arg_str.find('=') {
-                (&arg_str[2..eq_pos], Some(OsString::from(&arg_str[eq_pos + 1..])))
+                (
+                    &arg_str[2..eq_pos],
+                    Some(OsString::from(&arg_str[eq_pos + 1..])),
+                )
             } else {
                 (&arg_str[2..], None)
             };
-            
-            let def = by_name.get(option_name)
+
+            let def = by_name
+                .get(option_name)
                 .ok_or_else(|| ParseError::UnknownOption(format!("--{}", option_name)))?;
-            
+
             if options.contains_key(&def.name) {
                 return Err(ParseError::DuplicateOption(def.name.clone()));
             }
-            
+
             let final_value = if def.has_value {
                 if let Some(v) = value {
                     Some(v)
@@ -177,55 +190,59 @@ pub fn parse_command_line(
                 }
             } else {
                 if value.is_some() {
-                    return Err(ParseError::ValidationError(ValidationError::new(
-                        format!("Option '{}' does not accept a value", def.name)
-                    )));
+                    return Err(ParseError::ValidationError(ValidationError::new(format!(
+                        "Option '{}' does not accept a value",
+                        def.name
+                    ))));
                 }
                 None
             };
-            
+
             // Validate if there's a validator and a value
             if let (Some(validator), Some(val)) = (def.validator, &final_value) {
                 validator(val).map_err(ParseError::ValidationError)?;
             }
-            
+
             options.insert(def.name.clone(), final_value);
         } else if arg_str.starts_with('-') && arg_str.len() > 1 {
             // Short flag(s)
             let flags = &arg_str[1..];
             let flag_chars: Vec<char> = flags.chars().collect();
-            
+
             for (j, &flag_char) in flag_chars.iter().enumerate() {
-                let def = by_flag.get(&flag_char)
+                let def = by_flag
+                    .get(&flag_char)
                     .ok_or_else(|| ParseError::UnknownOption(format!("-{}", flag_char)))?;
-                
+
                 if options.contains_key(&def.name) {
                     return Err(ParseError::DuplicateOption(def.name.clone()));
                 }
-                
+
                 let is_last_flag = j == flag_chars.len() - 1;
-                
+
                 if def.has_value {
                     if !is_last_flag {
-                        return Err(ParseError::InvalidFlagCombination(
-                            format!("Flag '{}' requires a value but is not the last in combination '{}'", flag_char, flags)
-                        ));
+                        return Err(ParseError::InvalidFlagCombination(format!(
+                            "Flag '{}' requires a value but is not the last in combination '{}'",
+                            flag_char, flags
+                        )));
                     }
-                    
-                    let final_value = if i + 1 < args.len() && !args[i + 1].to_string_lossy().starts_with('-') {
-                        i += 1;
-                        Some(args[i].clone())
-                    } else if let Some(default) = &def.default_value {
-                        Some(default.clone())
-                    } else {
-                        return Err(ParseError::MissingValue(def.name.clone()));
-                    };
-                    
+
+                    let final_value =
+                        if i + 1 < args.len() && !args[i + 1].to_string_lossy().starts_with('-') {
+                            i += 1;
+                            Some(args[i].clone())
+                        } else if let Some(default) = &def.default_value {
+                            Some(default.clone())
+                        } else {
+                            return Err(ParseError::MissingValue(def.name.clone()));
+                        };
+
                     // Validate if there's a validator
                     if let (Some(validator), Some(val)) = (def.validator, &final_value) {
                         validator(val).map_err(ParseError::ValidationError)?;
                     }
-                    
+
                     options.insert(def.name.clone(), final_value);
                 } else {
                     options.insert(def.name.clone(), None);
@@ -236,14 +253,14 @@ pub fn parse_command_line(
             arguments.extend_from_slice(&args[i..]);
             break;
         }
-        
+
         i += 1;
     }
-    
+
     // Apply default values only for options that were explicitly specified
     // (Don't auto-add all options with defaults to the result)
     // The defaults are already applied above when options are processed
-    
+
     Ok(ParsedCommand {
         executable_path,
         options,
@@ -256,20 +273,20 @@ pub fn generate_help(
     command_name: &str,
     description: &str,
     usage_pattern: &str,
-    option_definitions: &[OptionDefinition]
+    option_definitions: &[OptionDefinition],
 ) -> String {
     let mut help = String::new();
     help.push_str(&format!("Usage: {} {}\n\n", command_name, usage_pattern));
     help.push_str(&format!("{}\n\n", description));
     help.push_str("Options:\n");
-    
+
     for def in option_definitions {
         let short_flag = format!("-{}", def.flag);
         let long_flag = format!("--{}", def.name);
         let flags = format!("{}, {}", short_flag, long_flag);
         help.push_str(&format!("  {:<20} {}\n", flags, def.help_text));
     }
-    
+
     help
 }
 
@@ -279,17 +296,24 @@ pub fn validate_existing_file(value: &OsStr) -> Result<(), ValidationError> {
     if path.exists() {
         Ok(())
     } else {
-        Err(ValidationError::new(format!("File does not exist: {}", path.display())))
+        Err(ValidationError::new(format!(
+            "File does not exist: {}",
+            path.display()
+        )))
     }
 }
 
 pub fn validate_positive_integer(value: &OsStr) -> Result<(), ValidationError> {
-    let s = value.to_str()
+    let s = value
+        .to_str()
         .ok_or_else(|| ValidationError::new("Invalid UTF-8 in number".to_string()))?;
-    let n: u32 = s.parse()
+    let n: u32 = s
+        .parse()
         .map_err(|_| ValidationError::new("Not a valid positive integer".to_string()))?;
     if n == 0 {
-        return Err(ValidationError::new("Value must be greater than zero".to_string()));
+        return Err(ValidationError::new(
+            "Value must be greater than zero".to_string(),
+        ));
     }
     Ok(())
 }
@@ -299,24 +323,32 @@ pub fn handle_version_output(version_mode: Option<&std::ffi::OsStr>, command_nam
     let mode = version_mode
         .map(|v| v.to_string_lossy())
         .unwrap_or_else(|| "copyright".into());
-    
+
     let version_str = mode.to_lowercase();
     match version_str.as_str() {
         "version" | "v" => {
             // Just version number
             println!("{} {}", command_name, env!("CARGO_PKG_VERSION"));
-        },
+        }
         "copyright" | "c" => {
             // Copyright info (default)
-            println!("{} {} (rusty-sharutils)", command_name, env!("CARGO_PKG_VERSION"));
+            println!(
+                "{} {} (rusty-sharutils)",
+                command_name,
+                env!("CARGO_PKG_VERSION")
+            );
             println!("Copyright (C) 2025 rusty-sharutils contributors");
             println!("This is free software; see the source for copying conditions.");
             println!("There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A");
             println!("PARTICULAR PURPOSE.");
-        },
+        }
         "verbose" => {
             // Verbose - full licensing terms
-            println!("{} {} (rusty-sharutils)", command_name, env!("CARGO_PKG_VERSION"));
+            println!(
+                "{} {} (rusty-sharutils)",
+                command_name,
+                env!("CARGO_PKG_VERSION")
+            );
             println!("Copyright (C) 2025 rusty-sharutils contributors");
             println!();
             println!("This program is free software: you can redistribute it and/or modify");
@@ -331,10 +363,14 @@ pub fn handle_version_output(version_mode: Option<&std::ffi::OsStr>, command_nam
             println!();
             println!("You should have received a copy of the GNU General Public License");
             println!("along with this program.  If not, see <https://www.gnu.org/licenses/>.");
-        },
+        }
         _ => {
             // Default to copyright for unknown modes
-            println!("{} {} (rusty-sharutils)", command_name, env!("CARGO_PKG_VERSION"));
+            println!(
+                "{} {} (rusty-sharutils)",
+                command_name,
+                env!("CARGO_PKG_VERSION")
+            );
             println!("Copyright (C) 2025 rusty-sharutils contributors");
             println!("This is free software; see the source for copying conditions.");
             println!("There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A");
@@ -344,13 +380,18 @@ pub fn handle_version_output(version_mode: Option<&std::ffi::OsStr>, command_nam
 }
 
 /// Handles more-help option consistently across all commands
-pub fn handle_more_help(command_name: &str, description: &str, usage: &str, options: &[OptionDefinition]) {
+pub fn handle_more_help(
+    command_name: &str,
+    description: &str,
+    usage: &str,
+    options: &[OptionDefinition],
+) {
     let help_text = generate_help(command_name, description, usage, options);
-    
+
     // Try to use a pager, fall back to direct output
     match std::process::Command::new("less")
-        .arg("-F")  // exit if content fits on one screen
-        .arg("-R")  // allow ANSI color codes
+        .arg("-F") // exit if content fits on one screen
+        .arg("-R") // allow ANSI color codes
         .stdin(std::process::Stdio::piped())
         .spawn()
     {
@@ -387,28 +428,25 @@ pub fn debug_print_parsed_command(parsed: &ParsedCommand) {
     eprintln!();
 }
 
-/// Print config file options if specified
+/// Print config file option notices to standard error if specified.
 pub fn print_config_file_options(parsed: &ParsedCommand) {
     if let Some(save_file) = parsed.option_value("save-opts") {
-        println!("Note: Would save current options to: {:?}", save_file);
+        eprintln!("Note: Would save current options to: {:?}", save_file);
     }
-    
+
     if let Some(load_file) = parsed.option_value("load-opts") {
-        println!("Note: Would load options from: {:?}", load_file);
+        eprintln!("Note: Would load options from: {:?}", load_file);
     }
 }
 
 // Uuencoding functionality
 // Standard uuencoding translation table (from GNU sharutils)
 const UU_STD: [u8; 64] = [
-    b'`', b'!', b'"', b'#', b'$', b'%', b'&', b'\'',
-    b'(', b')', b'*', b'+', b',', b'-', b'.', b'/',
-    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
-    b'8', b'9', b':', b';', b'<', b'=', b'>', b'?',
-    b'@', b'A', b'B', b'C', b'D', b'E', b'F', b'G',
-    b'H', b'I', b'J', b'K', b'L', b'M', b'N', b'O',
-    b'P', b'Q', b'R', b'S', b'T', b'U', b'V', b'W',
-    b'X', b'Y', b'Z', b'[', b'\\', b']', b'^', b'_'
+    b'`', b'!', b'"', b'#', b'$', b'%', b'&', b'\'', b'(', b')', b'*', b'+', b',', b'-', b'.',
+    b'/', b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b':', b';', b'<', b'=', b'>',
+    b'?', b'@', b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'I', b'J', b'K', b'L', b'M', b'N',
+    b'O', b'P', b'Q', b'R', b'S', b'T', b'U', b'V', b'W', b'X', b'Y', b'Z', b'[', b'\\', b']',
+    b'^', b'_',
 ];
 
 // Base64 encoding table (from GNU sharutils base64.c)
@@ -426,34 +464,38 @@ fn enc(value: u8) -> u8 {
 pub fn uuencode_block(input: &[u8], output: &mut [u8]) -> usize {
     let mut out_pos = 0;
     let mut in_pos = 0;
-    
+
     while in_pos + 3 <= input.len() && out_pos + 4 <= output.len() {
         let b0 = input[in_pos];
         let b1 = input[in_pos + 1];
         let b2 = input[in_pos + 2];
-        
+
         output[out_pos] = enc(b0 >> 2);
         output[out_pos + 1] = enc(((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F));
         output[out_pos + 2] = enc(((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03));
         output[out_pos + 3] = enc(b2 & 0x3F);
-        
+
         in_pos += 3;
         out_pos += 4;
     }
-    
+
     // Handle remaining bytes (padding)
     if in_pos < input.len() && out_pos + 4 <= output.len() {
         let b0 = input[in_pos];
-        let b1 = if in_pos + 1 < input.len() { input[in_pos + 1] } else { 0 };
-        
+        let b1 = if in_pos + 1 < input.len() {
+            input[in_pos + 1]
+        } else {
+            0
+        };
+
         output[out_pos] = enc(b0 >> 2);
         output[out_pos + 1] = enc(((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F));
         output[out_pos + 2] = enc((b1 & 0x0F) << 2);
         output[out_pos + 3] = enc(0);
-        
+
         out_pos += 4;
     }
-    
+
     out_pos
 }
 
@@ -463,55 +505,57 @@ pub fn uuencode_block(input: &[u8], output: &mut [u8]) -> usize {
 pub fn base64_encode_block(input: &[u8], output: &mut [u8]) -> usize {
     let mut out_pos = 0;
     let mut in_pos = 0;
-    
+
     while in_pos + 3 <= input.len() && out_pos + 4 <= output.len() {
         let b0 = input[in_pos];
         let b1 = input[in_pos + 1];
         let b2 = input[in_pos + 2];
-        
+
         output[out_pos] = BASE64_TABLE[(b0 >> 2) as usize];
         output[out_pos + 1] = BASE64_TABLE[(((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)) as usize];
         output[out_pos + 2] = BASE64_TABLE[(((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03)) as usize];
         output[out_pos + 3] = BASE64_TABLE[(b2 & 0x3F) as usize];
-        
+
         in_pos += 3;
         out_pos += 4;
     }
-    
+
     // Handle remaining bytes (with padding)
     if in_pos < input.len() && out_pos + 4 <= output.len() {
         let b0 = input[in_pos];
-        let b1 = if in_pos + 1 < input.len() { input[in_pos + 1] } else { 0 };
-        
+        let b1 = if in_pos + 1 < input.len() {
+            input[in_pos + 1]
+        } else {
+            0
+        };
+
         output[out_pos] = BASE64_TABLE[(b0 >> 2) as usize];
         output[out_pos + 1] = BASE64_TABLE[(((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)) as usize];
-        
+
         if in_pos + 1 < input.len() {
             output[out_pos + 2] = BASE64_TABLE[((b1 & 0x0F) << 2) as usize];
         } else {
             output[out_pos + 2] = b'=';
         }
         output[out_pos + 3] = b'=';
-        
+
         out_pos += 4;
     }
-    
+
     out_pos
 }
 
 /// Encode filename using base64 (for --encode-file-name option)
 pub fn base64_encode_filename(filename: &str) -> String {
     let input_bytes = filename.as_bytes();
-    let output_len = ((input_bytes.len() + 2) / 3) * 4; // BASE64_LENGTH macro equivalent
+    let output_len = input_bytes.len().div_ceil(3) * 4; // BASE64_LENGTH macro equivalent
     let mut output = vec![0u8; output_len];
-    
+
     let written = base64_encode_block(input_bytes, &mut output);
     output.truncate(written);
-    
-    // Convert to string, replacing padding with no padding for filenames
+
+    // Convert to string while retaining Base64 padding required by GNU headers.
     String::from_utf8(output).unwrap_or_else(|_| filename.to_string())
-        .trim_end_matches('=')
-        .to_string()
 }
 
 /// Main encoding function that reads input in 45-byte chunks and outputs encoded lines.
@@ -526,7 +570,7 @@ pub fn encode<R: std::io::Read, W: std::io::Write>(
     loop {
         let mut buf = [0u8; 45];
         let mut buf_out = [0u8; 64];
-        
+
         // Read up to 45 bytes from input
         let rdct = match input.read(&mut buf) {
             Ok(0) => break, // EOF
@@ -544,7 +588,7 @@ pub fn encode<R: std::io::Read, W: std::io::Write>(
             // First character is the encoded count
             let count_char = enc(rdct as u8);
             output.write_all(&[count_char])?;
-            
+
             // Encode the data block
             uuencode_block(&buf[..rdct], &mut buf_out)
         } else {
@@ -554,7 +598,7 @@ pub fn encode<R: std::io::Read, W: std::io::Write>(
 
         // Write encoded data
         output.write_all(&buf_out[..wrct])?;
-        
+
         // Write newline
         output.write_all(b"\n")?;
 
@@ -576,21 +620,21 @@ pub fn write_uuencode_header<W: std::io::Write>(
     encode_filename: bool,
 ) -> std::io::Result<()> {
     let mut header = String::from("begin");
-    
+
     if use_base64 {
         header.push_str("-base64");
     }
-    
+
     if encode_filename {
         header.push_str("-encoded");
     }
-    
+
     let display_filename = if encode_filename {
         base64_encode_filename(filename)
     } else {
         filename.to_string()
     };
-    
+
     writeln!(output, "{} {:o} {}", header, mode, display_filename)?;
     Ok(())
 }
@@ -613,31 +657,35 @@ pub fn write_uuencode_trailer<W: std::io::Write>(
     Ok(())
 }
 pub fn validate_version_mode(value: &OsStr) -> Result<(), ValidationError> {
-    let s = value.to_str()
+    let s = value
+        .to_str()
         .ok_or_else(|| ValidationError::new("Invalid UTF-8 in version mode".to_string()))?;
-    
+
     match s.to_lowercase().as_str() {
         "version" | "v" | "copyright" | "c" | "verbose" => Ok(()),
         _ => Err(ValidationError::new(
-            "Version mode must be 'version', 'copyright', or 'verbose'".to_string()
-        ))
+            "Version mode must be 'version', 'copyright', or 'verbose'".to_string(),
+        )),
     }
 }
 
 /// Validates that a file path is valid (basic check for reasonable characters)
 /// Used for config files and other file path options across all sharutils commands
 pub fn validate_file_path(value: &OsStr) -> Result<(), ValidationError> {
-    let s = value.to_str()
+    let s = value
+        .to_str()
         .ok_or_else(|| ValidationError::new("Invalid UTF-8 in file path".to_string()))?;
-    
+
     // Basic validation - just check for null bytes and excessive length
     if s.contains('\0') {
-        return Err(ValidationError::new("File path cannot contain null bytes".to_string()));
+        return Err(ValidationError::new(
+            "File path cannot contain null bytes".to_string(),
+        ));
     }
     if s.len() > 4096 {
         return Err(ValidationError::new("File path too long".to_string()));
     }
-    
+
     Ok(())
 }
 
@@ -656,11 +704,8 @@ mod tests {
     #[test]
     fn test_parse_simple_command() {
         let options = standard_options();
-        let args = vec![
-            OsString::from("test-cmd"),
-            OsString::from("--help"),
-        ];
-        
+        let args = vec![OsString::from("test-cmd"), OsString::from("--help")];
+
         let result = parse_command_line(&options, args.into_iter()).unwrap();
         assert!(result.is_option_set("help"));
         assert!(!result.is_option_set("version"));
@@ -675,7 +720,7 @@ mod tests {
             OsString::from("file1.txt"),
             OsString::from("file2.txt"),
         ];
-        
+
         let result = parse_command_line(&options, args.into_iter()).unwrap();
         assert_eq!(result.arguments.len(), 2);
         assert_eq!(result.arguments[0], OsString::from("file1.txt"));
@@ -685,11 +730,8 @@ mod tests {
     #[test]
     fn test_unknown_option_error() {
         let options = standard_options();
-        let args = vec![
-            OsString::from("test-cmd"),
-            OsString::from("--unknown"),
-        ];
-        
+        let args = vec![OsString::from("test-cmd"), OsString::from("--unknown")];
+
         let result = parse_command_line(&options, args.into_iter());
         assert!(matches!(result, Err(ParseError::UnknownOption(_))));
     }
@@ -705,12 +747,9 @@ mod tests {
             validator: None,
             help_text: "Test mode".to_string(),
         });
-        
-        let args = vec![
-            OsString::from("test-cmd"),
-            OsString::from("-hm"),
-        ];
-        
+
+        let args = vec![OsString::from("test-cmd"), OsString::from("-hm")];
+
         let result = parse_command_line(&options, args.into_iter()).unwrap();
         assert!(result.is_option_set("help"));
         assert!(result.is_option_set("mode"));
@@ -727,12 +766,12 @@ mod tests {
             validator: None,
             help_text: "File path".to_string(),
         });
-        
+
         let args = vec![
             OsString::from("test-cmd"),
             OsString::from("--file=test.txt"),
         ];
-        
+
         let result = parse_command_line(&options, args.into_iter()).unwrap();
         assert!(result.is_option_set("file"));
         assert_eq!(result.option_value("file").unwrap(), OsStr::new("test.txt"));
@@ -749,13 +788,13 @@ mod tests {
             validator: None,
             help_text: "File path".to_string(),
         });
-        
+
         let args = vec![
             OsString::from("test-cmd"),
             OsString::from("-f"),
             OsString::from("test.txt"),
         ];
-        
+
         let result = parse_command_line(&options, args.into_iter()).unwrap();
         assert!(result.is_option_set("file"));
         assert_eq!(result.option_value("file").unwrap(), OsStr::new("test.txt"));
@@ -772,12 +811,9 @@ mod tests {
             validator: None,
             help_text: "File path".to_string(),
         });
-        
-        let args = vec![
-            OsString::from("test-cmd"),
-            OsString::from("-f"),
-        ];
-        
+
+        let args = vec![OsString::from("test-cmd"), OsString::from("-f")];
+
         let result = parse_command_line(&options, args.into_iter());
         assert!(matches!(result, Err(ParseError::MissingValue(_))));
     }
@@ -793,15 +829,15 @@ mod tests {
             validator: None,
             help_text: "Output file".to_string(),
         });
-        
-        let args = vec![
-            OsString::from("test-cmd"),
-            OsString::from("-o"),
-        ];
-        
+
+        let args = vec![OsString::from("test-cmd"), OsString::from("-o")];
+
         let result = parse_command_line(&options, args.into_iter()).unwrap();
         assert!(result.is_option_set("output"));
-        assert_eq!(result.option_value("output").unwrap(), OsStr::new("default.txt"));
+        assert_eq!(
+            result.option_value("output").unwrap(),
+            OsStr::new("default.txt")
+        );
     }
 
     #[test]
@@ -812,7 +848,7 @@ mod tests {
             OsString::from("--help"),
             OsString::from("--help"),
         ];
-        
+
         let result = parse_command_line(&options, args.into_iter());
         assert!(matches!(result, Err(ParseError::DuplicateOption(_))));
     }
@@ -827,7 +863,7 @@ mod tests {
             OsString::from("--not-an-option"),
             OsString::from("file.txt"),
         ];
-        
+
         let result = parse_command_line(&options, args.into_iter()).unwrap();
         assert!(result.is_option_set("help"));
         assert_eq!(result.arguments.len(), 2);
@@ -842,9 +878,10 @@ mod tests {
             options: HashMap::new(),
             arguments: Vec::new(),
         };
-        
-        cmd.options.insert("test".to_string(), Some(OsString::from("value")));
-        
+
+        cmd.options
+            .insert("test".to_string(), Some(OsString::from("value")));
+
         assert_eq!(
             cmd.option_value_or_default("test", OsStr::new("default")),
             OsStr::new("value")
@@ -859,7 +896,7 @@ mod tests {
     fn test_generate_help() {
         let options = standard_options();
         let help = generate_help("testcmd", "Test command", "[OPTIONS] files...", &options);
-        
+
         assert!(help.contains("testcmd"));
         assert!(help.contains("Test command"));
         assert!(help.contains("--help"));
@@ -879,7 +916,7 @@ mod tests {
     fn test_validate_existing_file() {
         // Test with a file that should exist (current dir)
         assert!(validate_existing_file(OsStr::new(".")).is_ok());
-        
+
         // Test with a file that shouldn't exist
         assert!(validate_existing_file(OsStr::new("/nonexistent/file/path")).is_err());
     }
@@ -893,7 +930,7 @@ mod tests {
         assert!(validate_version_mode(OsStr::new("c")).is_ok());
         assert!(validate_version_mode(OsStr::new("verbose")).is_ok());
         assert!(validate_version_mode(OsStr::new("VERSION")).is_ok()); // case insensitive
-        
+
         // Test invalid modes
         assert!(validate_version_mode(OsStr::new("invalid")).is_err());
         assert!(validate_version_mode(OsStr::new("")).is_err());
@@ -907,15 +944,17 @@ mod tests {
         assert!(validate_file_path(OsStr::new("simple.txt")).is_ok());
         assert!(validate_file_path(OsStr::new("/absolute/path")).is_ok());
         assert!(validate_file_path(OsStr::new("./relative/path")).is_ok());
-        
+
         // Test path with null byte (should fail)
-        let null_path = unsafe { std::str::from_utf8_unchecked(&[b'f', b'i', b'l', b'e', 0, b't', b'x', b't']) };
+        let null_path = unsafe {
+            std::str::from_utf8_unchecked(&[b'f', b'i', b'l', b'e', 0, b't', b'x', b't'])
+        };
         assert!(validate_file_path(OsStr::new(null_path)).is_err());
-        
+
         // Test excessively long path
         let long_path = "a".repeat(5000);
         assert!(validate_file_path(OsStr::new(&long_path)).is_err());
-        
+
         // Test reasonable length path
         let ok_path = "a".repeat(100);
         assert!(validate_file_path(OsStr::new(&ok_path)).is_ok());
@@ -938,6 +977,96 @@ mod tests {
         assert_eq!(&output, b"QUI=");
         assert_eq!(base64_encode_block(b"Cat", &mut output), 4);
         assert_eq!(&output, b"Q2F0");
+    }
+
+    #[test]
+    fn base64_encoded_filename_retains_required_padding() {
+        assert_eq!(base64_encode_filename("filename"), "ZmlsZW5hbWU=");
+    }
+
+    #[test]
+    fn reads_uuencode_headers_after_preamble() {
+        let variants = [
+            ("begin 640 output.bin", 0o640, "output.bin", false),
+            ("begin-base64 640 output.bin", 0o640, "output.bin", true),
+            (
+                "begin-encoded 600 b3V0cHV0LmJpbg==",
+                0o600,
+                "output.bin",
+                false,
+            ),
+            (
+                "begin-base64-encoded 600 b3V0cHV0LmJpbg==",
+                0o600,
+                "output.bin",
+                true,
+            ),
+            (
+                "begin-encoded-base64 600 b3V0cHV0LmJpbg==",
+                0o600,
+                "output.bin",
+                true,
+            ),
+        ];
+
+        for (line, mode, filename, is_base64) in variants {
+            let input = format!("mail preamble\r\n{line}\r\n");
+            let mut reader = std::io::Cursor::new(input);
+            let header = uudecode::read_header(&mut reader).unwrap();
+
+            assert_eq!(header.mode, mode, "{line}");
+            assert_eq!(header.filename, filename, "{line}");
+            assert_eq!(
+                header.encoding,
+                if is_base64 {
+                    uudecode::Encoding::Base64
+                } else {
+                    uudecode::Encoding::Uu
+                },
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn skips_preamble_lines_that_only_start_with_begin() {
+        let encoded = b"beginning of the message\nbegin 640 output.bin\n";
+        let mut reader = std::io::Cursor::new(encoded);
+
+        let header = uudecode::read_header(&mut reader).unwrap();
+
+        assert_eq!(header.filename, "output.bin");
+        assert_eq!(header.mode, 0o640);
+    }
+
+    #[test]
+    fn decodes_classic_body_and_leaves_trailing_text_unread() {
+        let encoded = b"begin 640 output.bin\n\"04(`\r\n`\r\nend\r\ntrailing text\n";
+        let mut reader = std::io::Cursor::new(encoded);
+        let header = uudecode::read_header(&mut reader).unwrap();
+        let mut output = Vec::new();
+
+        uudecode::decode_body(&mut reader, &header, &mut output).unwrap();
+
+        assert_eq!(output, b"AB");
+        let mut trailing = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut trailing).unwrap();
+        assert_eq!(trailing, "trailing text\n");
+    }
+
+    #[test]
+    fn decodes_wrapped_base64_body_and_leaves_trailing_text_unread() {
+        let encoded = b"begin-base64 640 output.bin\nQ2\r\nF0\r\n====\r\ntrailing text\n";
+        let mut reader = std::io::Cursor::new(encoded);
+        let header = uudecode::read_header(&mut reader).unwrap();
+        let mut output = Vec::new();
+
+        uudecode::decode_body(&mut reader, &header, &mut output).unwrap();
+
+        assert_eq!(output, b"Cat");
+        let mut trailing = String::new();
+        std::io::BufRead::read_line(&mut reader, &mut trailing).unwrap();
+        assert_eq!(trailing, "trailing text\n");
     }
 
     #[test]

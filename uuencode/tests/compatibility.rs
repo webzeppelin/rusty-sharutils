@@ -158,12 +158,24 @@ fn encodes_stdin_as_classic_uuencode() {
 }
 
 #[test]
+fn config_option_notices_do_not_pollute_encoded_stdout() {
+    let output = rust_uuencode(
+        &[OsString::from("--save-opts=ignored"), OsString::from("cat")],
+        b"Cat",
+    );
+
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"begin 644 cat\n#0V%T\n`\nend\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Would save current options"));
+}
+
+#[test]
 fn encodes_stdin_as_base64_with_an_encoded_filename() {
     let output = rust_uuencode(
         &[
             OsString::from("--base64"),
             OsString::from("--encode-file-name"),
-            OsString::from("file name"),
+            OsString::from("file name.bin"),
         ],
         b"A",
     );
@@ -171,7 +183,7 @@ fn encodes_stdin_as_base64_with_an_encoded_filename() {
     assert!(output.status.success());
     assert_eq!(
         output.stdout,
-        b"begin-base64-encoded 644 ZmlsZSBuYW1l\nQQ==\n====\n"
+        b"begin-base64-encoded 644 ZmlsZSBuYW1lLmJpbg==\nQQ==\n====\n"
     );
 }
 
