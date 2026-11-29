@@ -23,8 +23,7 @@ This documentation reflects the AutoGen-generated “invoke man” content for `
 
 ## Help / Usage (`--help`, `--more-help`)
 
-The same usage text is printed for `--help` and `--more-help`.  
-`--more-help` passes the text through a pager (disabled on platforms without a working `fork(2)`). Pager is chosen via `PAGER` (default: `more`). Both exit with status **0**.
+The same usage text is printed for `--help` and `--more-help`. This implementation prints help directly and does not invoke a pager. Both exit with status **0**.
 
 ```
 shar (GNU sharutils) - create a shell archive
@@ -271,7 +270,7 @@ Archive-name: name/part##
 Adds a “Cut here” line at the start of each output file.
 
 ### `-t`, `--translate` — translate messages in the script
-If `LANG` is set, messages printed by `shar` will be in that language. By default, generated script messages are in English; this option localizes the script’s messages according to `LANG` at generation time.
+Accepted for command-line compatibility. Generated archive messages currently remain in English; no message catalogs are bundled or consulted.
 
 ---
 
@@ -327,17 +326,17 @@ Use only base filenames when restoring. Useful when building a shar from several
 ## Internationalization options
 
 ### `--no-i18n` — do not internationalize
-Produce archives that always print English messages at unpack time.
+Accepted for command-line compatibility. Messages are English by default, so this currently has no additional effect.
 
 ### `--print-text-domain-dir` — print directory with shar messages
-Print the directory where `shar` looks for message catalogs and exit.
+Print `/usr/share/locale` and exit. This implementation does not currently load message catalogs.
 
 ---
 
 ## Feedback options
 
 ### `-q`, `--quiet` — do not output verbose messages
-Omit progress messages.
+Suppress non-fatal creation warnings. Errors are still reported.
 
 ### `--silent` — alias for `--quiet`
 
@@ -345,10 +344,11 @@ Omit progress messages.
 
 ## Presetting / Configuration
 
-Any option not marked “not presettable” can be preset via configuration (`rc`/`ini`) files.
+Supported options can be preset via configuration files. Options are applied in this order: `$HOME/.sharrc` (or `$HOME` itself when it is a file), each explicit `-r`/`--load-opts` file in command-line order, then command-line options. Later values override earlier ones. `--no-load-opts` disables all preset loading.
 
-- `libopts` searches `$HOME` for option data. `HOME` is expanded at runtime.
-- If `$HOME` is a **file**, that file is processed. If a **directory**, `~/.sharrc` is searched within it.
+- `-r FILE` and `--load-opts=FILE` add explicit preset files.
+- `-R FILE` and `--save-opts=FILE` save the effective option state to a file.
+- `-R` or `--save-opts` without a value saves to `$HOME/.sharrc` (or to `$HOME` itself when it is a file).
 
 **Formats:**
 - `option-name` followed by a value on the same line. Separator may be space, `:`, or `=`.
@@ -383,7 +383,7 @@ yields an `option-name.sub-opt` string value of:
 
 `AutoOpts` does not track suboptions; treat values as hierarchical. It provides search over the associated name/value list (see `optionFindValue`).
 
-**Related help/config options:** see `--version`, `--help`, `--more-help`, `--save-opts`, `--load-opts` in the usage block.
+**Related help/config options:** see `--version`, `--help`, `--more-help`, `--save-opts`, `--load-opts` in the usage block. Version modes `v`, `c`, and `n` print version, copyright, and license information, respectively. Unknown options, malformed values, and invalid preset entries are reported with their source file where applicable.
 
 ---
 

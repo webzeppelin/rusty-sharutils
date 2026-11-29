@@ -102,16 +102,16 @@
 - Implement the documented version modes and text-domain-directory output; `--more-help` may use a pager only through a safely spawned command and must fall back to ordinary help when no pager is available.
 - Provide shared preset read/write helpers for `$HOME/.sharrc`, `-r/--load-opts`, `-R/--save-opts`, and `--no-load-opts`. Support the documented key/value entries, continuations, command sections, and XML-style compound values for both `shar` and `unshar`; do not add a generic CLI or configuration dependency. Apply HOME presets first, explicit `-r` files in command-line order, then command-line options; `-R FILE` saves to `FILE` and `-R` without a value saves to `$HOME/.sharrc`.
 
-- [ ] **Step 1: Add core preset parser tests** for key/value separators, continuations, `[SHAR]`/`[UNSHAR]` and `<?program ...>` sections, XML compound values, mixed-section-style rejection, malformed input, and `$HOME` as a file or directory.
-- [ ] **Step 2: Run `cargo test -p sharutils-core`** and confirm the new preset tests fail before implementation.
-- [ ] **Step 3: Implement bounded shared preset parsing and saving** in `core/src/presets.rs`, including explicit errors for invalid or oversized configuration input.
-- [ ] **Step 4: Add `shar` CLI tests** for mail headers and required-option errors; overwrite approval, refusal, and unavailable-terminal behavior; version/help aliases and modes; text-domain output; precedence; repeated loads; `--no-load-opts`; and saved presets.
-- [ ] **Step 5: Run the targeted `shar` tests** and confirm the new header, prompt, and preset cases fail before implementation.
-- [ ] **Step 6: Implement and validate header and interactive overwrite behavior** without changing the existing non-interactive safe default.
-- [ ] **Step 7: Integrate presets in `shar`** with command-line values overriding presets; reject unknown, malformed, or invalid preset values with the option name and source file in the error.
-- [ ] **Step 8: Implement the remaining documented message, quiet, version, help, translation, and text-domain behaviors** while keeping the generated archive’s default messages compatible with the existing format.
-- [ ] **Step 9: Update the `shar` man page** to distinguish implemented options from unsupported legacy AutoOpts features and document config precedence.
-- [ ] **Step 10: Run `cargo test -p shar --test archive`** and confirm the complete targeted suite passes.
+- [x] **Step 1: Add core preset parser tests** for key/value separators, continuations, `[SHAR]`/`[UNSHAR]` and `<?program ...>` sections, XML compound values, mixed-section-style rejection, malformed input, and `$HOME` as a file or directory.
+- [x] **Step 2: Run `cargo test -p sharutils-core`** and confirm the new preset tests fail before implementation.
+- [x] **Step 3: Implement bounded shared preset parsing and saving** in `core/src/presets.rs`, including explicit errors for invalid or oversized configuration input.
+- [x] **Step 4: Add `shar` CLI tests** for mail headers and required-option errors; overwrite approval, refusal, and unavailable-terminal behavior; version/help aliases and modes; text-domain output; precedence; repeated loads; `--no-load-opts`; and saved presets.
+- [x] **Step 5: Run the targeted `shar` tests** and confirm the new header, prompt, and preset cases fail before implementation.
+- [x] **Step 6: Implement and validate header and interactive overwrite behavior** without changing the existing non-interactive safe default.
+- [x] **Step 7: Integrate presets in `shar`** with command-line values overriding presets; reject unknown, malformed, or invalid preset values with the option name and source file in the error.
+- [x] **Step 8: Implement the remaining documented message, quiet, version, help, translation, and text-domain behaviors** while keeping the generated archive’s default messages compatible with the existing format.
+- [x] **Step 9: Update the `shar` man page** to distinguish implemented options from unsupported legacy AutoOpts features and document config precedence.
+- [x] **Step 10: Run `cargo test -p shar --test archive`** and confirm the complete targeted suite passes.
 
 ### Task 4: Safely recognize GNU-generated archives and compressed members
 

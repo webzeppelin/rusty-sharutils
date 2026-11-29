@@ -127,8 +127,7 @@ pub fn decompress(
 }
 
 fn decompress_xz(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
-    let mut stream =
-        xz2::stream::Stream::new_stream_decoder(u64::MAX, 0).map_err(invalid_xz)?;
+    let mut stream = xz2::stream::Stream::new_stream_decoder(u64::MAX, 0).map_err(invalid_xz)?;
     let mut decoded = [0; 8192];
     let mut finishing = false;
 

@@ -22,10 +22,56 @@ impl TestDir {
     }
 }
 
+#[test]
+fn net_headers_include_each_split_part_number() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"split header\n".repeat(4_000)).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args([
+            "--net-headers",
+            "--archive-name=release",
+            "--split-size-limit=8K",
+            "--output-prefix=part",
+            "file",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let first = fs::read_to_string(dir.0.join("part.01")).unwrap();
+    let second = fs::read_to_string(dir.0.join("part.02")).unwrap();
+    assert!(first.starts_with("Submitted-by: "));
+    assert!(first.contains("Archive-name: release/part01\n"));
+    assert!(second.contains("Archive-name: release/part02\n"));
+}
+
 impl Drop for TestDir {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn quiet_suppresses_nonfatal_oversized_member_warnings() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("large"), b"oversized\n".repeat(900)).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args([
+            "--quiet",
+            "--whole-size-limit=8K",
+            "--output-prefix=part",
+            "large",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
 }
 
 fn extract(script: &[u8], dir: &Path, overwrite: bool) {
@@ -1459,7 +1505,6 @@ fn compressed_archives_support_no_piping() {
             return;
         }
     }
-
     let dir = TestDir::new();
     let source = dir.0.join("src");
     let target = dir.0.join("dest");
@@ -1483,4 +1528,326 @@ fn compressed_archives_support_no_piping() {
         assert_eq!(fs::read(target.join("file")).unwrap(), content);
         fs::remove_file(target.join("file")).unwrap();
     }
+}
+
+#[test]
+fn net_headers_require_an_archive_name_and_include_part_number() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+
+    let missing_name = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["--net-headers", "file"])
+        .output()
+        .unwrap();
+    assert!(!missing_name.status.success());
+    assert!(missing_name.stdout.is_empty());
+
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args([
+            "--net-headers",
+            "--archive-name",
+            "release",
+            "--submitter",
+            "author@example",
+            "file",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    assert!(
+        archive.stdout.starts_with(
+            b"Submitted-by: author@example\nArchive-name: release/part01\n\n#!/bin/sh\n"
+        )
+    );
+}
+
+#[test]
+fn query_user_prompts_on_a_terminal_and_leaves_existing_files_on_refusal() {
+    if Command::new("script").arg("--version").output().is_err() {
+        eprintln!("skipping interactive overwrite test: script is not installed");
+        return;
+    }
+
+    let dir = TestDir::new();
+    let source = dir.0.join("source");
+    let output = dir.0.join("output");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(source.join("file"), b"new\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&source)
+        .args(["--query-user", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    fs::write(output.join("archive.sh"), archive.stdout).unwrap();
+
+    for (answer, expected) in [(b"y\n".as_slice(), b"new\n".as_slice()), (b"n\n", b"old\n")] {
+        fs::write(output.join("file"), b"old\n").unwrap();
+        let mut child = Command::new("script")
+            .current_dir(&output)
+            .args([
+                "--quiet",
+                "--return",
+                "--command",
+                "sh archive.sh",
+                "/dev/null",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(answer).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(output.join("file")).unwrap(), expected);
+    }
+}
+
+#[test]
+fn query_user_without_a_terminal_fails_without_overwriting() {
+    let dir = TestDir::new();
+    let source = dir.0.join("source");
+    let output = dir.0.join("output");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(source.join("file"), b"new\n").unwrap();
+    fs::write(output.join("file"), b"old\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&source)
+        .args(["-X", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    fs::write(output.join("archive.sh"), archive.stdout).unwrap();
+
+    let result = Command::new("sh")
+        .current_dir(&output)
+        .arg("archive.sh")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(fs::read(output.join("file")).unwrap(), b"old\n");
+}
+
+#[test]
+fn query_user_is_incompatible_with_vanilla_operation() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-V", "-X", "file"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("query-user"));
+}
+
+#[test]
+fn version_modes_help_aliases_and_text_domain_output_work() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+
+    for (args, expected) in [
+        (vec!["--version"], "0.1.0"),
+        (vec!["--version=c"], "Copyright"),
+        (vec!["--version=n"], "GNU General Public License"),
+        (vec!["-vc"], "Copyright"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&dir.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+    }
+
+    let invalid_version = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .arg("--version=")
+        .output()
+        .unwrap();
+    assert!(!invalid_version.status.success());
+    assert!(String::from_utf8_lossy(&invalid_version.stderr).contains("version mode"));
+
+    for option in ["--help", "--more-help", "-!"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&dir.0)
+            .arg(option)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Usage: shar"));
+    }
+
+    let domain = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .arg("--print-text-domain-dir")
+        .output()
+        .unwrap();
+    assert!(domain.status.success());
+    assert_eq!(domain.stdout, b"/usr/share/locale\n");
+}
+
+#[test]
+fn preset_files_apply_in_order_and_command_line_options_override_them() {
+    let dir = TestDir::new();
+    let home = dir.0.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(
+        home.join(".sharrc"),
+        "[SHAR]\nnet-headers\narchive-name=home\nsubmitter=home@example\n",
+    )
+    .unwrap();
+    let first = dir.0.join("first.rc");
+    let second = dir.0.join("second.rc");
+    fs::write(&first, "[SHAR]\narchive-name=first\n").unwrap();
+    fs::write(&second, "[SHAR]\narchive-name=second\n").unwrap();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+
+    let loaded = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .env("HOME", &home)
+        .args(["-r"])
+        .arg(&first)
+        .args(["--load-opts"])
+        .arg(&second)
+        .arg("file")
+        .output()
+        .unwrap();
+    assert!(
+        loaded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&loaded.stderr)
+    );
+    assert!(String::from_utf8_lossy(&loaded.stdout).contains("Archive-name: second/part01"));
+    assert!(String::from_utf8_lossy(&loaded.stdout).contains("Submitted-by: home@example"));
+
+    let overridden = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .env("HOME", &home)
+        .arg("--archive-name=command-line")
+        .arg("file")
+        .output()
+        .unwrap();
+    assert!(
+        overridden.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overridden.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&overridden.stdout).contains("Archive-name: command-line/part01")
+    );
+}
+
+#[test]
+fn no_load_opts_disables_home_presets_and_preset_errors_name_the_source() {
+    let dir = TestDir::new();
+    let home = dir.0.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(
+        home.join(".sharrc"),
+        "[SHAR]\nnet-headers\narchive-name=from-home\n",
+    )
+    .unwrap();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+
+    let disabled = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .env("HOME", &home)
+        .args(["--no-load-opts", "file"])
+        .output()
+        .unwrap();
+    assert!(disabled.status.success());
+    assert!(!String::from_utf8_lossy(&disabled.stdout).contains("Archive-name:"));
+
+    let invalid = dir.0.join("invalid.rc");
+    fs::write(&invalid, "[SHAR]\nunknown-option\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .env("HOME", &home)
+        .arg("--load-opts")
+        .arg(&invalid)
+        .arg("file")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains(invalid.to_str().unwrap()));
+    assert!(error.contains("unknown-option"));
+}
+
+#[test]
+fn save_opts_writes_effective_settings_and_default_home_path() {
+    let dir = TestDir::new();
+    let home = dir.0.join("home");
+    fs::create_dir(&home).unwrap();
+    let output = dir.0.join("saved.rc");
+
+    let saved = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .env("HOME", &home)
+        .args(["-R"])
+        .arg(&output)
+        .args([
+            "--net-headers",
+            "--archive-name=stored",
+            "--submitter=author@example",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let contents = fs::read_to_string(&output).unwrap();
+    assert!(contents.contains("net-headers"));
+    assert!(contents.contains("archive-name=stored"));
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+    let reloaded = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .env("HOME", &home)
+        .arg("--load-opts")
+        .arg(&output)
+        .arg("file")
+        .output()
+        .unwrap();
+    assert!(
+        reloaded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reloaded.stderr)
+    );
+    assert!(String::from_utf8_lossy(&reloaded.stdout).contains("Archive-name: stored/part01"));
+
+    let default_saved = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .env("HOME", &home)
+        .args(["-R", "--archive-name=default"])
+        .output()
+        .unwrap();
+    assert!(default_saved.status.success());
+    assert!(home.join(".sharrc").is_file());
 }

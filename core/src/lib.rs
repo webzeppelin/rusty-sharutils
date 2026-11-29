@@ -21,6 +21,9 @@ pub mod split_archive;
 /// Streaming compression and decompression for supported archive formats.
 pub mod compression;
 
+/// Bounded parser and writer for sharutils option preset files.
+pub mod presets;
+
 /// Streaming gzip compression and decompression.
 pub mod gzip;
 

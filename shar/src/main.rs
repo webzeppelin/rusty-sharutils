@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -20,9 +21,343 @@ struct ArchiveSettings {
     timestamp: bool,
     force_prefix: bool,
     no_piping: bool,
+    query_user: bool,
+    quiet: bool,
     delimiter: String,
     compression: Option<sharutils_core::compression::CompressionFormat>,
     compression_level: u8,
+}
+
+struct PreparedArguments {
+    args: Vec<OsString>,
+    save_path: Option<PathBuf>,
+}
+
+fn prepare_arguments(arguments: Vec<OsString>) -> Result<PreparedArguments, String> {
+    let no_load = arguments
+        .iter()
+        .any(|argument| argument == "--no-load-opts");
+    let mut command_args = Vec::new();
+    let mut load_paths = Vec::new();
+    let mut save_path = None;
+    let mut save_requested = false;
+    let mut options = true;
+    let mut intermix_type = false;
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        if !options {
+            command_args.push(argument.clone());
+            index += 1;
+            continue;
+        }
+        if argument == "--" {
+            options = false;
+            command_args.push(argument.clone());
+            index += 1;
+            continue;
+        }
+        if argument == "--no-load-opts" {
+            index += 1;
+            continue;
+        }
+        if argument == "-r" || argument == "--load-opts" {
+            let path = arguments
+                .get(index + 1)
+                .ok_or_else(|| format!("{argument:?} requires a file"))?;
+            load_paths.push(PathBuf::from(path));
+            index += 2;
+            continue;
+        }
+        if let Some(path) = argument
+            .to_str()
+            .and_then(|value| value.strip_prefix("--load-opts="))
+            .or_else(|| argument.to_str().and_then(|value| value.strip_prefix("-r")))
+        {
+            if path.is_empty() {
+                return Err("load-opts requires a file".into());
+            }
+            load_paths.push(PathBuf::from(path));
+            index += 1;
+            continue;
+        }
+        if argument == "-R" || argument == "--save-opts" {
+            save_requested = true;
+            if let Some(path) = arguments
+                .get(index + 1)
+                .filter(|path| !path.to_string_lossy().starts_with('-'))
+            {
+                save_path = Some(PathBuf::from(path));
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(path) = argument
+            .to_str()
+            .and_then(|value| value.strip_prefix("--save-opts="))
+            .or_else(|| argument.to_str().and_then(|value| value.strip_prefix("-R")))
+        {
+            save_requested = true;
+            if !path.is_empty() {
+                save_path = Some(PathBuf::from(path));
+            }
+            index += 1;
+            continue;
+        }
+        command_args.push(argument.clone());
+        if argument
+            .to_str()
+            .is_some_and(|value| value == "-p" || value == "--intermix-type" || value == "-P")
+        {
+            intermix_type |= argument == "-p" || argument == "--intermix-type";
+            index += 1;
+            continue;
+        }
+        if expects_separate_value(argument) {
+            index += 1;
+            if index < arguments.len() {
+                command_args.push(arguments[index].clone());
+                index += 1;
+            }
+            continue;
+        }
+        if !argument.to_string_lossy().starts_with('-') && !intermix_type {
+            options = false;
+        }
+        index += 1;
+    }
+
+    let mut preset_args = Vec::new();
+    if !no_load {
+        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+            let source = if fs::metadata(&home).is_ok_and(|metadata| metadata.is_dir()) {
+                home.join(".sharrc")
+            } else {
+                home.clone()
+            };
+            let loaded = sharutils_core::presets::read_home(&home, "shar")
+                .map_err(|error| format!("{}: {error}", source.display()))?;
+            append_preset_args(&mut preset_args, &source, loaded)?;
+            for path in load_paths {
+                let loaded = sharutils_core::presets::read(&path, "shar")
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                append_preset_args(&mut preset_args, &path, loaded)?;
+            }
+        } else if !load_paths.is_empty() {
+            for path in load_paths {
+                let loaded = sharutils_core::presets::read(&path, "shar")
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                append_preset_args(&mut preset_args, &path, loaded)?;
+            }
+        }
+    }
+    if save_requested && save_path.is_none() {
+        save_path = Some(default_preset_path()?);
+    }
+    preset_args.extend(command_args);
+    Ok(PreparedArguments {
+        args: preset_args,
+        save_path,
+    })
+}
+
+fn expects_separate_value(argument: &OsString) -> bool {
+    matches!(
+        argument.to_str(),
+        Some(
+            "-I" | "-o"
+                | "-l"
+                | "-L"
+                | "-d"
+                | "-C"
+                | "-g"
+                | "-n"
+                | "-s"
+                | "--archive-name"
+                | "--compactor"
+                | "--here-delimiter"
+                | "--input-file-list"
+                | "--level-for-gzip"
+                | "--level-of-compression"
+                | "--output-prefix"
+                | "--split-size-limit"
+                | "--submitter"
+                | "--whole-size-limit"
+        )
+    )
+}
+fn append_preset_args(
+    args: &mut Vec<OsString>,
+    source: &Path,
+    options: Vec<sharutils_core::presets::PresetOption>,
+) -> Result<(), String> {
+    for option in options {
+        validate_preset_option(&option)
+            .map_err(|error| format!("{}: option --{}: {error}", source.display(), option.name))?;
+        let argument = match option.value {
+            Some(value) => format!("--{}={value}", option.name),
+            None => format!("--{}", option.name),
+        };
+        args.push(OsString::from(argument));
+    }
+    Ok(())
+}
+
+fn add_saved_option(
+    options: &mut Vec<sharutils_core::presets::PresetOption>,
+    name: &str,
+    value: Option<String>,
+) {
+    options.push(sharutils_core::presets::PresetOption {
+        name: name.into(),
+        value,
+    });
+}
+
+fn path_value(path: &Path) -> Result<String, String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "preset paths must be valid UTF-8".into())
+}
+
+fn validate_version_mode(mode: Option<&str>) -> Result<(), String> {
+    if let Some(mode) = mode {
+        if mode.is_empty() {
+            return Err("version mode must not be empty".into());
+        }
+        for character in mode.chars() {
+            if !matches!(character, 'v' | 'c' | 'n') {
+                return Err(format!("invalid version mode: {mode}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_version(mode: Option<&str>) -> io::Result<()> {
+    validate_version_mode(mode)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mode = mode.unwrap_or("v");
+    for character in mode.chars() {
+        let mode = match character {
+            'v' => "v",
+            'c' => "c",
+            'n' => "verbose",
+            _ => unreachable!("version mode validated"),
+        };
+        sharutils_core::handle_version_output(Some(std::ffi::OsStr::new(mode)), "shar");
+    }
+    Ok(())
+}
+
+fn print_help() {
+    println!(
+        "shar (rusty-sharutils) - create a shell archive\n\
+         Usage: shar [OPTION]... [FILE]...\n\
+         \n\
+         Encoding: -M, -B, -T, -V\n\
+         Compression: -C PROGRAM, -g LEVEL, --gzip, -p, -P\n\
+         Output: -o PREFIX, -l SIZE, -L SIZE, -I FILE\n\
+         Headers: -a, -n NAME, -s NAME, -c\n\
+         Extraction policy: -x, -X, -Q, -f\n\
+         Configuration: -r FILE, -R[FILE], --no-load-opts\n\
+         Other: -q, -t, --no-i18n, --print-text-domain-dir, -v[MODE], -h, -!"
+    );
+}
+
+fn validate_preset_option(option: &sharutils_core::presets::PresetOption) -> Result<(), String> {
+    let name = option.name.as_str();
+    let takes_value = matches!(
+        name,
+        "archive-name"
+            | "compactor"
+            | "here-delimiter"
+            | "input-file-list"
+            | "level-for-gzip"
+            | "level-of-compression"
+            | "output-prefix"
+            | "split-size-limit"
+            | "submitter"
+            | "version"
+            | "whole-size-limit"
+    );
+    let known = takes_value
+        || matches!(
+            name,
+            "basename"
+                | "cut-mark"
+                | "force-prefix"
+                | "gzip"
+                | "help"
+                | "intermix-type"
+                | "more-help"
+                | "mixed-uuencode"
+                | "net-headers"
+                | "no-character-count"
+                | "no-check-existing"
+                | "no-i18n"
+                | "no-md5-digest"
+                | "no-piping"
+                | "no-timestamp"
+                | "print-text-domain-dir"
+                | "quiet"
+                | "quiet-unshar"
+                | "query-user"
+                | "silent"
+                | "stdin-file-list"
+                | "text-files"
+                | "translate"
+                | "uuencode"
+                | "vanilla-operation"
+        );
+    if !known {
+        return Err("unknown preset option".into());
+    }
+    let Some(value) = &option.value else {
+        if takes_value && name != "version" {
+            return Err("option requires a value".into());
+        }
+        return Ok(());
+    };
+    if !takes_value {
+        return Err("option does not accept a value".into());
+    }
+    match name {
+        "archive-name" | "submitter" => {
+            header_value(std::ffi::OsStr::new(value))?;
+        }
+        "compactor" => {
+            parse_compactor(std::ffi::OsStr::new(value))?;
+        }
+        "here-delimiter" => {
+            custom_delimiter(std::ffi::OsStr::new(value))?;
+        }
+        "level-for-gzip" | "level-of-compression" => {
+            parse_compression_level(std::ffi::OsStr::new(value))?;
+        }
+        "split-size-limit" | "whole-size-limit" => {
+            parse_size(std::ffi::OsStr::new(value))?;
+        }
+        "version" => {
+            validate_version_mode(Some(value))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn default_preset_path() -> Result<PathBuf, String> {
+    let home = env::var_os("HOME").ok_or("HOME is not set; cannot choose preset save path")?;
+    let home = PathBuf::from(home);
+    match fs::metadata(&home) {
+        Ok(metadata) if metadata.is_file() => Ok(home),
+        Ok(metadata) if metadata.is_dir() => Ok(home.join(".sharrc")),
+        Ok(_) => Err("HOME must be a regular file or directory".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(home.join(".sharrc")),
+        Err(error) => Err(format!("{}: {error}", home.display())),
+    }
 }
 
 fn main() {
@@ -33,15 +368,23 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let prepared = prepare_arguments(env::args_os().skip(1).collect())?;
+    let save_path = prepared.save_path;
     let mut paths = Vec::new();
     let mut options = true;
     let mut intermix_type = false;
-    let mut args = env::args_os().skip(1);
+    let mut args = prepared.args.into_iter();
     let mut encoding = Encoding::Mixed;
     let mut basename = false;
     let mut cut_mark = false;
     let mut archive_name = None;
     let mut submitter = None;
+    let mut net_headers = false;
+    let mut query_user = false;
+    let mut quiet = false;
+    let mut quiet_unshar = false;
+    let mut translate = false;
+    let mut no_i18n = false;
     let mut vanilla = false;
     let mut checks = ArchiveSettings {
         digest: true,
@@ -49,6 +392,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         timestamp: true,
         force_prefix: false,
         no_piping: false,
+        query_user: false,
+        quiet: false,
         delimiter: "SHAR_EOF".into(),
         compression: None,
         compression_level: 9,
@@ -58,17 +403,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut output_prefix = None;
     let mut whole_size = None;
     let mut split_size = None;
+    let mut delimiter_value = None;
     while let Some(arg) = args.next() {
         if options && arg == "--" {
             options = false;
-        } else if options && (arg == "--help" || arg == "-h") {
-            println!(
-                "Usage: shar [-B|-M|-T] [-VcfFmxDqQPSz] [-C gzip|bzip2|xz|none] [-g LEVEL] [-d DELIM] [-n NAME] [-s SUBMITTER] [-I FILE] [-o PREFIX] [-l SIZE|-L SIZE] [--] [FILE...]\nCreate a shell archive on standard output or in PREFIX.01.\n-l splits between files; -L may split files; -S reads filenames from standard input."
-            );
+        } else if options && (arg == "--help" || arg == "--more-help" || arg == "-h" || arg == "-!")
+        {
+            print_help();
             return Ok(());
-        } else if options && (arg == "--version" || arg == "-v") {
-            println!("shar (rusty-sharutils) {}", env!("CARGO_PKG_VERSION"));
+        } else if options && arg == "--version" {
+            print_version(None)?;
             return Ok(());
+        } else if let Some(mode) = arg
+            .to_str()
+            .filter(|_| options)
+            .and_then(|value| value.strip_prefix("--version="))
+        {
+            print_version(Some(mode))?;
+            return Ok(());
+        } else if options && arg == "--print-text-domain-dir" {
+            println!("/usr/share/locale");
+            return Ok(());
+        } else if options && (arg == "--net-headers" || arg == "-a") {
+            net_headers = true;
+        } else if options && (arg == "--query-user" || arg == "-X") {
+            query_user = true;
+            checks.query_user = true;
         } else if options && (arg == "-B" || arg == "--uuencode") {
             encoding = Encoding::Binary;
         } else if options && (arg == "-M" || arg == "--mixed-uuencode") {
@@ -89,14 +449,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else if options && (arg == "-V" || arg == "--vanilla-operation") {
             vanilla = true;
             encoding = Encoding::Text;
-        } else if options
-            && (arg == "-q"
-                || arg == "--quiet"
-                || arg == "--silent"
-                || arg == "-Q"
-                || arg == "--quiet-unshar"
-                || arg == "--no-i18n")
-        {
+        } else if options && (arg == "-q" || arg == "--quiet" || arg == "--silent") {
+            quiet = true;
+            checks.quiet = true;
+        } else if options && (arg == "-Q" || arg == "--quiet-unshar") {
+            quiet_unshar = true;
+        } else if options && (arg == "-t" || arg == "--translate") {
+            translate = true;
+        } else if options && arg == "--no-i18n" {
+            no_i18n = true;
         } else if options && arg == "--force-prefix" {
             checks.force_prefix = true;
         } else if options && arg == "--no-piping" {
@@ -130,8 +491,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 args.next().ok_or("output prefix requires a value")?,
             ));
         } else if options && arg == "--here-delimiter" {
-            checks.delimiter =
-                custom_delimiter(&args.next().ok_or("here delimiter requires a value")?)?;
+            let value = args.next().ok_or("here delimiter requires a value")?;
+            checks.delimiter = custom_delimiter(&value)?;
+            delimiter_value = Some(value.to_string_lossy().into_owned());
         } else if options && arg == "--whole-size-limit" {
             whole_size = Some(parse_size(
                 &args.next().ok_or("whole size limit requires a value")?,
@@ -182,6 +544,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|s| s.strip_prefix("--here-delimiter="))
         {
             checks.delimiter = custom_delimiter(std::ffi::OsStr::new(value))?;
+            delimiter_value = Some(value.to_owned());
         } else if let Some(value) = arg
             .to_str()
             .filter(|_| options)
@@ -202,7 +565,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut chars = flags[1..].chars().peekable();
             while let Some(flag) = chars.next() {
                 match flag {
-                    'q' | 'Q' => {}
+                    'q' => {
+                        quiet = true;
+                        checks.quiet = true;
+                    }
+                    'Q' => quiet_unshar = true,
+                    'a' => net_headers = true,
+                    'X' => {
+                        query_user = true;
+                        checks.query_user = true;
+                    }
+                    't' => translate = true,
+                    'v' => {
+                        let mode = chars
+                            .next()
+                            .map(|first| first.to_string() + &chars.collect::<String>());
+                        print_version(mode.as_deref())?;
+                        return Ok(());
+                    }
                     'P' => checks.no_piping = true,
                     'F' => checks.force_prefix = true,
                     'D' => checks.digest = false,
@@ -248,6 +628,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             submitter = Some(header_value(&value)?);
                         } else {
                             checks.delimiter = custom_delimiter(&value)?;
+                            delimiter_value = Some(value.to_string_lossy().into_owned());
                         }
                         break;
                     }
@@ -272,6 +653,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if vanilla && checks.compression.is_some() {
         return Err("compression cannot be combined with vanilla operation".into());
     }
+    if net_headers && archive_name.is_none() {
+        return Err("--net-headers requires --archive-name".into());
+    }
+    if query_user && vanilla {
+        return Err("--query-user cannot be combined with vanilla operation".into());
+    }
+    if query_user && overwrite {
+        return Err("--query-user cannot be combined with --no-check-existing".into());
+    }
+    if net_headers && submitter.is_none() {
+        let submitter_value = env::var("USER")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| env::var("LOGNAME").ok().filter(|value| !value.is_empty()))
+            .unwrap_or_else(|| "unknown".into());
+        submitter = Some(header_value(std::ffi::OsStr::new(&submitter_value))?);
+    }
     if vanilla {
         checks.digest = false;
         checks.size = false;
@@ -291,6 +689,112 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if vanilla && split_size.is_some() {
         return Err("split size limit is not supported with vanilla operation".into());
+    }
+    if let Some(path) = save_path.as_deref() {
+        let mut saved = Vec::new();
+        if basename {
+            add_saved_option(&mut saved, "basename", None);
+        }
+        if cut_mark {
+            add_saved_option(&mut saved, "cut-mark", None);
+        }
+        if let Some(name) = archive_name {
+            add_saved_option(&mut saved, "archive-name", Some(name));
+        }
+        if let Some(name) = submitter {
+            add_saved_option(&mut saved, "submitter", Some(name));
+        }
+        if net_headers {
+            add_saved_option(&mut saved, "net-headers", None);
+        }
+        if query_user {
+            add_saved_option(&mut saved, "query-user", None);
+        }
+        if quiet {
+            add_saved_option(&mut saved, "quiet", None);
+        }
+        if quiet_unshar {
+            add_saved_option(&mut saved, "quiet-unshar", None);
+        }
+        if translate {
+            add_saved_option(&mut saved, "translate", None);
+        }
+        if no_i18n {
+            add_saved_option(&mut saved, "no-i18n", None);
+        }
+        if vanilla {
+            add_saved_option(&mut saved, "vanilla-operation", None);
+        }
+        if encoding != Encoding::Mixed {
+            let name = match encoding {
+                Encoding::Binary => "uuencode",
+                Encoding::Mixed => unreachable!(),
+                Encoding::Text => "text-files",
+            };
+            add_saved_option(&mut saved, name, None);
+        }
+        if checks.force_prefix {
+            add_saved_option(&mut saved, "force-prefix", None);
+        }
+        if checks.no_piping {
+            add_saved_option(&mut saved, "no-piping", None);
+        }
+        if let Some(format) = checks.compression {
+            let name = match format {
+                sharutils_core::compression::CompressionFormat::Gzip => "gzip",
+                sharutils_core::compression::CompressionFormat::Bzip2 => "compactor",
+                sharutils_core::compression::CompressionFormat::Xz => "compactor",
+            };
+            let value = match format {
+                sharutils_core::compression::CompressionFormat::Gzip => None,
+                sharutils_core::compression::CompressionFormat::Bzip2 => Some("bzip2".into()),
+                sharutils_core::compression::CompressionFormat::Xz => Some("xz".into()),
+            };
+            add_saved_option(&mut saved, name, value);
+        }
+        if checks.compression_level != 9 {
+            add_saved_option(
+                &mut saved,
+                "level-of-compression",
+                Some(checks.compression_level.to_string()),
+            );
+        }
+        if !checks.digest {
+            add_saved_option(&mut saved, "no-md5-digest", None);
+        }
+        if !checks.size {
+            add_saved_option(&mut saved, "no-character-count", None);
+        }
+        if !checks.timestamp {
+            add_saved_option(&mut saved, "no-timestamp", None);
+        }
+        if overwrite {
+            add_saved_option(&mut saved, "no-check-existing", None);
+        }
+        if let Some(path) = input_list.as_deref() {
+            if path == Path::new("-") {
+                add_saved_option(&mut saved, "stdin-file-list", None);
+            } else {
+                add_saved_option(&mut saved, "input-file-list", Some(path_value(path)?));
+            }
+        }
+        if let Some(prefix) = output_prefix.as_deref() {
+            add_saved_option(&mut saved, "output-prefix", Some(path_value(prefix)?));
+        }
+        if let Some(size) = whole_size {
+            add_saved_option(&mut saved, "whole-size-limit", Some(size.to_string()));
+        }
+        if let Some(size) = split_size {
+            add_saved_option(&mut saved, "split-size-limit", Some(size.to_string()));
+        }
+        if intermix_type {
+            add_saved_option(&mut saved, "intermix-type", None);
+        }
+        if let Some(delimiter) = delimiter_value {
+            add_saved_option(&mut saved, "here-delimiter", Some(delimiter));
+        }
+        sharutils_core::presets::save(path, "shar", &saved)?;
+        return Ok(());
     }
     if paths.is_empty() {
         let reader: Box<dyn BufRead> = match input_list {
@@ -337,29 +841,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Box::new(io::stdout())
     };
     let mut out = BufWriter::new(output);
-    let mut header = String::new();
-    if cut_mark && split_size.is_none() {
-        header.push_str("---- Cut Here and feed the following to sh ----\n\n");
-    }
-    header.push_str("#!/bin/sh\n# Shell archive created by rusty-sharutils\nset -e\n");
-    if let Some(name) = archive_name {
-        header.push_str(&format!("# Archive-name: {name}\n"));
-    }
-    if let Some(name) = submitter {
-        header.push_str(&format!("# Submitted-by: {name}\n"));
-    }
-    if overwrite {
-        header.push_str("set -- -c\n");
-    }
+    let archive_header = ArchiveHeader {
+        cut_mark,
+        archive_name,
+        submitter,
+        net_headers,
+        overwrite,
+        quiet_unshar,
+    };
+    let header = archive_header.render(1, split_size.is_none());
     let header_size = header.len() as u64;
     let mut out = if let Some(limit) = split_size {
         let mut archive = TemporaryFile::new()?;
-        archive.file.write_all(header.as_bytes())?;
+        archive
+            .file
+            .write_all(archive_header.script_header(false).as_bytes())?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
         let id = format!("{:032x}", now.as_nanos() ^ u128::from(std::process::id()));
         ArchiveOutput::Chunked(ChunkedOutput {
             writer: out,
             archive,
+            header: archive_header.clone(),
             prefix: output_prefix.ok_or("size limit requires an output prefix")?,
             limit,
             cut_mark,
@@ -371,7 +873,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             writer: out,
             prefix: output_prefix.ok_or("whole size limit requires an output prefix")?,
             limit,
-            header,
+            header: archive_header,
             current_size: header_size,
             members: 0,
             part: 1,
@@ -535,6 +1037,64 @@ fn format_part_path(format: &str, part: u64) -> io::Result<String> {
     Ok(output)
 }
 
+#[derive(Clone)]
+struct ArchiveHeader {
+    cut_mark: bool,
+    archive_name: Option<String>,
+    submitter: Option<String>,
+    net_headers: bool,
+    overwrite: bool,
+    quiet_unshar: bool,
+}
+
+impl ArchiveHeader {
+    fn network_headers(&self, part: u64) -> String {
+        if !self.net_headers {
+            return String::new();
+        }
+        let archive_name = self.archive_name.as_deref().unwrap_or_default();
+        let suffix = if archive_name.contains('/') {
+            String::new()
+        } else {
+            format!("/part{part:02}")
+        };
+        format!(
+            "Submitted-by: {}\nArchive-name: {archive_name}{suffix}\n\n",
+            self.submitter.as_deref().unwrap_or("unknown")
+        )
+    }
+
+    fn script_header(&self, include_cut_mark: bool) -> String {
+        let mut header = String::new();
+        if include_cut_mark && self.cut_mark {
+            header.push_str("---- Cut Here and feed the following to sh ----\n\n");
+        }
+        header.push_str("#!/bin/sh\n");
+        if !self.quiet_unshar {
+            header.push_str("# Shell archive created by rusty-sharutils\n");
+        }
+        header.push_str("set -e\n");
+        if !self.net_headers {
+            if let Some(name) = &self.archive_name {
+                header.push_str(&format!("# Archive-name: {name}\n"));
+            }
+            if let Some(name) = &self.submitter {
+                header.push_str(&format!("# Submitted-by: {name}\n"));
+            }
+        }
+        if self.overwrite {
+            header.push_str("set -- -c\n");
+        }
+        header
+    }
+
+    fn render(&self, part: u64, include_cut_mark: bool) -> String {
+        let mut header = self.network_headers(part);
+        header.push_str(&self.script_header(include_cut_mark));
+        header
+    }
+}
+
 enum ArchiveOutput {
     Single(BufWriter<Box<dyn Write>>),
     Split(SplitOutput),
@@ -544,6 +1104,7 @@ enum ArchiveOutput {
 struct ChunkedOutput {
     writer: BufWriter<Box<dyn Write>>,
     archive: TemporaryFile,
+    header: ArchiveHeader,
     prefix: PathBuf,
     limit: u64,
     cut_mark: bool,
@@ -554,7 +1115,7 @@ struct SplitOutput {
     writer: BufWriter<Box<dyn Write>>,
     prefix: PathBuf,
     limit: u64,
-    header: String,
+    header: ArchiveHeader,
     current_size: u64,
     members: usize,
     part: u64,
@@ -602,11 +1163,12 @@ impl ArchiveOutput {
                         .create_new(true)
                         .open(part_path(&split.prefix, split.part)?)?;
                     split.writer = BufWriter::new(Box::new(output));
-                    split.writer.write_all(split.header.as_bytes())?;
-                    split.current_size = split.header.len() as u64;
+                    let header = split.header.render(split.part, true);
+                    split.writer.write_all(header.as_bytes())?;
+                    split.current_size = header.len() as u64;
                     split.members = 0;
                 }
-                if split.current_size + size + 7 > split.limit {
+                if split.current_size + size + 7 > split.limit && !checks.quiet {
                     eprintln!(
                         "shar: warning: {} does not fit within the whole-file size limit",
                         path.display()
@@ -660,6 +1222,9 @@ impl ArchiveOutput {
                                 .open(part_path(&chunked.prefix, number)?)?,
                         ));
                     }
+                    chunked
+                        .writer
+                        .write_all(chunked.header.network_headers(number).as_bytes())?;
                     chunked.writer.write_all(header.as_bytes())?;
                     let mut input = Read::by_ref(&mut chunked.archive.file).take(size);
                     sharutils_core::encode(&mut input, &mut chunked.writer, false)?;
@@ -758,7 +1323,7 @@ fn archive_entry(
             out,
             "if [ -L {quoted} ]; then echo 'refusing symbolic link' >&2; exit 1; fi"
         )?;
-        writeln!(out, "if [ ! -e {quoted} ] || [ \"${{1-}}\" = -c ]; then")?;
+        write_overwrite_guard(out, &quoted, checks.query_user)?;
         writeln!(out, "rm -f {quoted}")?;
         writeln!(out, "ln -s -- {target} {quoted}")?;
         writeln!(out, "fi")?;
@@ -775,7 +1340,7 @@ fn archive_entry(
             out,
             "if [ -L {quoted} ]; then echo 'refusing symbolic link' >&2; exit 1; fi"
         )?;
-        writeln!(out, "if [ ! -e {quoted} ] || [ \"${{1-}}\" = -c ]; then")?;
+        write_overwrite_guard(out, &quoted, checks.query_user)?;
         let mut file = File::open(path)?;
         let use_text = if checks.compression.is_some() {
             false
@@ -951,6 +1516,43 @@ fn archive_entry(
         return Err(format!("unsupported file type: {name}").into());
     }
     Ok(())
+}
+
+fn write_overwrite_guard(
+    out: &mut impl Write,
+    quoted_path: &str,
+    query_user: bool,
+) -> io::Result<()> {
+    if !query_user {
+        return writeln!(
+            out,
+            "if [ ! -e {quoted_path} ] || [ \"${{1-}}\" = -c ]; then"
+        );
+    }
+
+    writeln!(out, "shar_extract=yes")?;
+    writeln!(
+        out,
+        "if [ -e {quoted_path} ] && [ \"${{1-}}\" != -c ]; then"
+    )?;
+    writeln!(
+        out,
+        "if [ ! -r /dev/tty ]; then echo 'cannot query for overwrite: /dev/tty is unavailable' >&2; exit 1; fi"
+    )?;
+    writeln!(
+        out,
+        "printf 'Overwrite %s? [y/N] ' {quoted_path} >/dev/tty || exit 1"
+    )?;
+    writeln!(
+        out,
+        "if IFS= read -r shar_answer </dev/tty; then :; else shar_answer=; fi"
+    )?;
+    writeln!(
+        out,
+        "case \"$shar_answer\" in [yY]|[yY][eE][sS]) ;; *) shar_extract=no ;; esac"
+    )?;
+    writeln!(out, "fi")?;
+    writeln!(out, "if [ \"$shar_extract\" = yes ]; then")
 }
 
 fn compression_program(format: sharutils_core::compression::CompressionFormat) -> &'static str {
