@@ -30,6 +30,8 @@ fn run_archive(dir: &TestDir, archive: &str, options: &[&str]) -> std::process::
     let mut child = Command::new(env!("CARGO_BIN_EXE_unshar"))
         .current_dir(&dir.0)
         .args(options)
+        .env("TZ", "UTC")
+        .env("HOME", dir.0.join("home"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -52,6 +54,383 @@ fn archive(name: &str, body: &str) -> String {
          sed 's/^X//' > './{name}' <<'SHAR_EOF'\n{body}SHAR_EOF\n\
          chmod 644 './{name}'\nfi\nexit 0\n"
     )
+}
+
+fn has_supported_gnu_shar() -> bool {
+    let output = match Command::new("shar").arg("--version").output() {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping GNU compatibility: shar is not installed");
+            return false;
+        }
+        Err(error) => panic!("cannot run GNU shar: {error}"),
+    };
+    if !String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.contains("(GNU sharutils)") && line.ends_with("4.15.2"))
+    {
+        eprintln!("skipping GNU compatibility: expected GNU sharutils 4.15.2");
+        return false;
+    }
+    true
+}
+
+fn generate_gnu_archive(source: &TestDir, args: &[&str]) -> String {
+    let output = Command::new("shar")
+        .current_dir(&source.0)
+        .env("HOME", source.0.join("home"))
+        .env("TZ", "UTC")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn scans_mail_and_extracts_concatenated_archives_from_stdin() {
+    let dir = TestDir::new();
+    let input = format!(
+        "From: sender@example.test\nSubject: archives\n\n{}\nmail footer\n{}",
+        archive("first", "Xone\n"),
+        archive("second", "Xtwo\n")
+    );
+
+    let output = run_archive(&dir, &input, &[]);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(dir.0.join("first")).unwrap(), b"one\n");
+    assert_eq!(fs::read(dir.0.join("second")).unwrap(), b"two\n");
+}
+
+#[test]
+fn loads_unshar_presets_with_cli_precedence_and_supports_no_load_opts() {
+    let dir = TestDir::new();
+    let home = dir.0.join("home");
+    fs::create_dir(&home).unwrap();
+    let home_target = dir.0.join("home-target");
+    let explicit_target = dir.0.join("explicit-target");
+    let cli_target = dir.0.join("cli-target");
+    for path in [&home_target, &explicit_target, &cli_target] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(home.join(".sharrc"), "[UNSHAR]\ndirectory=home-target\n").unwrap();
+    let explicit = dir.0.join("options");
+    fs::write(&explicit, "[UNSHAR]\ndirectory=explicit-target\n").unwrap();
+    let input = archive("file", "Xpreset\n");
+
+    let output = run_archive(&dir, &input, &["--load-opts", explicit.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(explicit_target.join("file")).unwrap(), b"preset\n");
+
+    let output = run_archive(
+        &dir,
+        &input,
+        &[
+            "--load-opts",
+            explicit.to_str().unwrap(),
+            "--directory",
+            cli_target.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(cli_target.join("file")).unwrap(), b"preset\n");
+
+    let output = run_archive(
+        &dir,
+        &archive("disabled", "Xno preset\n"),
+        &["--no-load-opts", "--load-opts", explicit.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(dir.0.join("disabled")).unwrap(), b"no preset\n");
+}
+
+#[test]
+fn saves_and_reloads_unshar_option_presets() {
+    let dir = TestDir::new();
+    let target = dir.0.join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("file"), b"old\n").unwrap();
+    let options = dir.0.join("saved-options");
+    let input = archive("file", "Xnew\n");
+
+    let output = run_archive(
+        &dir,
+        &input,
+        &[
+            "--save-opts",
+            options.to_str().unwrap(),
+            "--directory",
+            target.to_str().unwrap(),
+            "--overwrite",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(target.join("file")).unwrap(), b"new\n");
+    fs::write(target.join("file"), b"old again\n").unwrap();
+
+    let output = run_archive(&dir, &input, &["--load-opts", options.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(target.join("file")).unwrap(), b"new\n");
+}
+
+#[test]
+fn safely_scans_exit_zero_separated_archives_and_rejects_split_conflicts() {
+    let dir = TestDir::new();
+    let input = format!(
+        "{}{}",
+        archive("first", "Xone\n"),
+        archive("second", "Xtwo\n")
+    );
+
+    let output = run_archive(&dir, &input, &["-e"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(dir.0.join("first")).unwrap(), b"one\n");
+    assert_eq!(fs::read(dir.0.join("second")).unwrap(), b"two\n");
+
+    let conflict = run_archive(&dir, &input, &["-e", "-E", "BOUNDARY"]);
+    assert!(!conflict.status.success());
+}
+
+#[test]
+fn safely_extracts_supported_gnu_shar_text_binary_directory_and_compression() {
+    if !has_supported_gnu_shar() {
+        return;
+    }
+
+    let source = TestDir::new();
+    let target = TestDir::new();
+    fs::create_dir(source.0.join("home")).unwrap();
+    let text = b"GNU text member\n";
+    let binary = b"\0\xffGNU binary\x80";
+    let compressed = b"GNU compressed member\n".repeat(256);
+    fs::write(source.0.join("text"), text).unwrap();
+    fs::write(source.0.join("binary"), binary).unwrap();
+    fs::create_dir_all(source.0.join("tree/sub")).unwrap();
+    fs::write(source.0.join("tree/sub/child"), text).unwrap();
+    fs::write(source.0.join("compressed"), &compressed).unwrap();
+
+    for (name, options, expected) in [
+        ("text", vec!["-m", "text"], text.as_slice()),
+        ("binary", vec!["-m", "-B", "binary"], binary.as_slice()),
+        ("tree/sub/child", vec!["-m", "tree"], text.as_slice()),
+        (
+            "compressed",
+            vec!["-m", "-z", "compressed"],
+            compressed.as_slice(),
+        ),
+        (
+            "compressed",
+            vec!["-m", "-j", "compressed"],
+            compressed.as_slice(),
+        ),
+        (
+            "compressed",
+            vec!["-m", "-C", "xz", "compressed"],
+            compressed.as_slice(),
+        ),
+    ] {
+        for entry in fs::read_dir(&target.0).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                fs::remove_dir_all(entry.path()).unwrap();
+            } else {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        let mut args = vec!["--no-i18n", "-q", "--no-md5-digest", "--no-character-count"];
+        args.extend(options);
+        let input = generate_gnu_archive(&source, &args);
+        let output = run_archive(&target, &input, &[]);
+        assert!(
+            output.status.success(),
+            "GNU archive for {name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(target.0.join(name)).unwrap(), expected);
+    }
+}
+
+#[test]
+fn rejects_unknown_gnu_commands_and_corrupt_compressed_members_safely() {
+    if !has_supported_gnu_shar() {
+        return;
+    }
+
+    let source = TestDir::new();
+    let target = TestDir::new();
+    fs::create_dir(source.0.join("home")).unwrap();
+    fs::write(source.0.join("file"), b"new content\n".repeat(256)).unwrap();
+    fs::write(target.0.join("file"), b"original").unwrap();
+
+    let valid = generate_gnu_archive(
+        &source,
+        &[
+            "--no-i18n",
+            "-q",
+            "--no-md5-digest",
+            "--no-character-count",
+            "-m",
+            "file",
+        ],
+    );
+    let lock_line = valid
+        .lines()
+        .find(|line| line.starts_with("lock_dir="))
+        .unwrap();
+    let lock_line = format!("{lock_line}\n");
+    let injected = valid.replacen(&lock_line, &format!("{lock_line}touch injected\n"), 1);
+    let output = run_archive(&target, &injected, &["-c"]);
+    assert!(!output.status.success());
+    assert!(!target.0.join("injected").exists());
+    assert_eq!(fs::read(target.0.join("file")).unwrap(), b"original");
+
+    let mut compressed = generate_gnu_archive(
+        &source,
+        &[
+            "--no-i18n",
+            "-q",
+            "--no-md5-digest",
+            "--no-character-count",
+            "-m",
+            "-z",
+            "file",
+        ],
+    )
+    .into_bytes();
+    let header = compressed
+        .windows(b"begin 600 _sh".len())
+        .position(|window| window == b"begin 600 _sh")
+        .unwrap();
+    let payload = compressed[header..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|offset| header + offset + 2)
+        .unwrap();
+    compressed[payload] = if compressed[payload] == b'A' {
+        b'B'
+    } else {
+        b'A'
+    };
+    let corrupted = String::from_utf8(compressed).unwrap();
+    let output = run_archive(&target, &corrupted, &["-c"]);
+    assert!(!output.status.success());
+    assert_eq!(fs::read(target.0.join("file")).unwrap(), b"original");
+}
+
+#[test]
+fn safely_restores_timestamp_from_gnu_shar_archive() {
+    if !has_supported_gnu_shar() {
+        return;
+    }
+
+    let source = TestDir::new();
+    let target = TestDir::new();
+    fs::create_dir(source.0.join("home")).unwrap();
+    let expected = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    fs::write(source.0.join("file"), b"timestamped\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(source.0.join("file"))
+        .unwrap()
+        .set_modified(expected)
+        .unwrap();
+    let input = generate_gnu_archive(
+        &source,
+        &[
+            "--no-i18n",
+            "-q",
+            "--no-md5-digest",
+            "--no-character-count",
+            "file",
+        ],
+    );
+    let output = run_archive(&target, &input, &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::metadata(target.0.join("file"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn verifies_default_gnu_digest_and_character_count_checks() {
+    if !has_supported_gnu_shar() {
+        return;
+    }
+
+    let source = TestDir::new();
+    let target = TestDir::new();
+    fs::create_dir(source.0.join("home")).unwrap();
+    fs::write(source.0.join("file"), b"verified GNU file\n").unwrap();
+    let input = generate_gnu_archive(&source, &["-q", "-m", "file"]);
+    let output = run_archive(&target, &input, &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(target.0.join("file")).unwrap(),
+        b"verified GNU file\n"
+    );
+}
+
+#[test]
+fn rejects_command_substitution_and_malformed_quoted_paths() {
+    let dir = TestDir::new();
+    let valid = archive("file", "Xdata\n");
+    let substitution = valid.replace(
+        "sed 's/^X//' > './file'",
+        "sed \"$(touch injected)\" > './file'",
+    );
+    let output = run_archive(&dir, &substitution, &[]);
+    assert!(!output.status.success());
+    assert!(!dir.0.join("injected").exists());
+
+    let malformed = valid.replace("if [ -L './file' ]", "if [ -L './file ]");
+    let output = run_archive(&dir, &malformed, &[]);
+    assert!(!output.status.success());
+    assert!(!dir.0.join("file").exists());
 }
 
 #[test]
@@ -498,7 +877,7 @@ fn round_trips_rust_shar_archive() {
 }
 
 #[test]
-fn safely_extracts_gzip_members_created_by_rust_shar() {
+fn safely_extracts_compressed_members_created_by_rust_shar() {
     let shar = PathBuf::from(env!("CARGO_BIN_EXE_unshar")).with_file_name(if cfg!(windows) {
         "shar.exe"
     } else {
@@ -515,35 +894,86 @@ fn safely_extracts_gzip_members_created_by_rust_shar() {
     fs::create_dir(&target).unwrap();
     let payload = b"compressible content\n".repeat(4_000);
     fs::write(source.join("file"), &payload).unwrap();
-    let archive = Command::new(shar)
-        .current_dir(&source)
-        .args(["--compactor=gzip", "-F", "-d", "marker", "file"])
-        .output()
-        .unwrap();
-    assert!(
-        archive.status.success(),
-        "{}",
-        String::from_utf8_lossy(&archive.stderr)
-    );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_unshar"))
-        .current_dir(&target)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&archive.stdout)
-        .unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert_eq!(fs::read(target.join("file")).unwrap(), payload);
+    for compactor in ["gzip", "bzip2", "xz"] {
+        let archive = Command::new(&shar)
+            .current_dir(&source)
+            .args([
+                format!("--compactor={compactor}"),
+                "-F".to_owned(),
+                "-d".to_owned(),
+                "marker".to_owned(),
+                "file".to_owned(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            archive.status.success(),
+            "{}",
+            String::from_utf8_lossy(&archive.stderr)
+        );
+        let mut child = Command::new(env!("CARGO_BIN_EXE_unshar"))
+            .current_dir(&target)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&archive.stdout)
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{compactor}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(target.join("file")).unwrap(), payload);
+        fs::remove_file(target.join("file")).unwrap();
+    }
+}
+
+#[test]
+fn safely_extracts_no_piping_compressed_archives_created_by_rust_shar() {
+    let shar = PathBuf::from(env!("CARGO_BIN_EXE_unshar")).with_file_name(if cfg!(windows) {
+        "shar.exe"
+    } else {
+        "shar"
+    });
+    if !shar.is_file() {
+        eprintln!("skipping Rust round-trip: build the shar binary first");
+        return;
+    }
+    let source = TestDir::new();
+    let target = TestDir::new();
+    let payload = b"no-piping compressed content\n".repeat(256);
+    fs::write(source.0.join("file"), &payload).unwrap();
+
+    for compactor in ["gzip", "bzip2", "xz"] {
+        let compactor_option = format!("--compactor={compactor}");
+        for prefix_option in ["-P", "-FP"] {
+            let archive = Command::new(&shar)
+                .current_dir(&source.0)
+                .args([prefix_option, compactor_option.as_str()])
+                .arg("file")
+                .output()
+                .unwrap();
+            assert!(
+                archive.status.success(),
+                "{}",
+                String::from_utf8_lossy(&archive.stderr)
+            );
+            let output = run_archive(&target, std::str::from_utf8(&archive.stdout).unwrap(), &[]);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(fs::read(target.0.join("file")).unwrap(), payload);
+            fs::remove_file(target.0.join("file")).unwrap();
+        }
+    }
 }
 
 #[test]
