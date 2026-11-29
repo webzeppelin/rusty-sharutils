@@ -18,6 +18,9 @@ pub mod archive_path;
 /// Framing for ordered shell-archive parts.
 pub mod split_archive;
 
+/// Streaming compression and decompression for supported archive formats.
+pub mod compression;
+
 /// Streaming gzip compression and decompression.
 pub mod gzip;
 
