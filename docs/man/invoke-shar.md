@@ -146,26 +146,24 @@ Allow positional parameter options so compression/encoding options can be interm
 - May appear multiple times.  
 - Must **not** be used with `--vanilla-operation`.
 
-Supported compactors include `xz`, `gzip`, and `bzip2`. (Historical options like `--gzip` are deprecated.) To use `xz`, specify `-C xz` or `--compactor=xz`.
+Supported compactors include `xz`, `gzip`, and `bzip2`. The `--gzip` option
+selects gzip; to use another format, specify `-C xz` or `--compactor=bzip2`.
 
 Specify compactor `none` to disable compression. Compressed files are **always** uuencoded; recipients need `uudecode` to unpack. Using `compress` is deprecated.
 
 ### `-g`, `--level-of-compression=LEVEL` — pass compression level
 Provide a numeric `LEVEL` (commonly 1–9). Used by `gzip`, `bzip2`, and `xz` (not by `compress`). Default is `9`.
 
-### `-j` — **bzip2** and **uuencode** files *(deprecated)*
-May appear multiple times. Compress with `bzip2` and uuencode prior to packing. Recipients need `uudecode` and `bzip2`.
+### `-j`, `-Z`, `-b` — unsupported legacy options
+
+These GNU sharutils options are not implemented. Use `-C bzip2` or
+`-C gzip`/`-z` to select supported compression. The `compress` format and
+its bits-per-code setting are unsupported.
 
 ### `-z` — **gzip** and **uuencode** files *(deprecated)*
 May appear multiple times. Compress with `gzip` and uuencode prior to packing. Recipients need `uudecode` and `gzip`.
 
-### `-Z` — **compress** and **uuencode** files *(deprecated)*
-May appear multiple times; must be compiled with `HAVE_COMPRESS`. Recipients need `uudecode` and `compress`.
-
 ### `--level-for-gzip` — alias for `--level-of-compression`
-
-### `-b`, `--bits-per-code=BITS` — pass bits (default 12) to `compress` *(deprecated)*
-Requires build-time `HAVE_COMPRESS`.
 
 ---
 
@@ -196,7 +194,9 @@ Member of the mixed-uuencode option class. Be cautious with non-ASCII bytes or f
 ### `-o`, `--output-prefix=PREFIX` — print output to `PREFIX.nn`
 Write archive parts to files `prefix.01` … `prefix.nn` instead of stdout. Required with `--whole-size-limit` or `--split-size-limit`.
 
-- If `prefix` contains `%`, it is treated as a `sprintf` format that prints a single decimal number. Otherwise `.%02d` is appended internally.
+- If `prefix` contains `%`, it must contain one decimal `%d` conversion, optionally
+  with zero-padding and a width up to 32. Other conversions are rejected.
+  Otherwise `.%02d` is appended internally.
 
 ### `-l`, `--whole-size-limit=SIZE` — split archive (not files) to *SIZE*
 Member of the **whole-size-limit** option class. Requires `--output-prefix`.

@@ -1,177 +1,103 @@
-# unshar — unpack a shar archive
-
-**Program:** `unshar` (GNU sharutils)  
-**Purpose:** Scan input for shell archives (shars) and unpack them by invoking the system shell.
-
----
+# unshar — safely unpack supported shell archives
 
 ## Synopsis
 
-```
-unshar [ -<flag> [<val>] | --<name>[{=| @}<val>] ]... [<file>...]
-```
-
-- If no files are given, **standard input** is processed.  
-- Each archive discovered in the input is passed to the shell to be unpacked.
-
-This documentation reflects the AutoGen-generated “invoke man” content for `unshar` (GNU sharutils), released under the GNU General Public License, version 3 or later.
-
----
-
-## Help / Usage (`--help`, `--more-help`)
-
-The same usage text is printed for `--help` and `--more-help`.  
-`--more-help` passes the text through a pager (disabled on platforms without a working `fork(2)`). The pager is chosen via the `PAGER` environment variable (default: `more`). Both exit with status code **0**.
-
-```
-unshar (GNU sharutils) - unpack a shar archive
-Usage:  unshar [ -<flag> [<val>] | --<name>[{=| @}<val>] ]... [<file>...]
-
-   -d, --directory=DIR        unpack into the directory DIR
-   -c, --overwrite            overwrite any pre-existing files
-   -f, --force                an alias for the 'overwrite' option
-   -E, --split-at=SPLIT-PAT   split input on SPLIT-PAT lines
-   -e, --exit-0               split input on "exit 0" lines
-                                - prohibits the option 'split-at'
-   -D, --debug                debug the shell code
-   -v, --version[=MODE]       output version information and exit
-   -h, --help                 display extended usage information and exit
-   -!, --more-help            extended usage information passed thru pager
-   -R, --save-opts[=FILE]     save the option state to the config file FILE
-   -r, --load-opts=FILE       load options from the config file FILE
-                                - disabled as '--no-load-opts'
-                                - may appear multiple times
-
-Options are specified by doubled hyphens and their name or by a single
-hyphen and the flag character.
-
-If no arguments are provided, input arguments are read from stdin,
-one per line; blank and '#'-prefixed lines are comments.
-'standin' may not be a terminal (tty).
-
-The following option preset mechanisms are supported:
- - reading file $HOME/.sharrc
-
-'unshar' scans the input files (typically email messages) looking for the
-start of a shell archive.  If no files are given, then standard input is
-processed instead.  It then passes each archive discovered through an
-invocation of the shell program to unpack it.
-
-Please send bug reports to:  <bug-gnu-utils@gnu.org>
+```text
+unshar [-c|-f] [-d DIR] [-e|-E PATTERN] [-r FILE] [-R [FILE]]
+       [--no-load-opts] [--unsafe-execute [-D]] [FILE...]
 ```
 
----
+With no input files, `unshar` reads standard input. Input files are scanned for
+archives, so email headers and other surrounding text may appear before,
+between, or after archives. Multiple files and concatenated archives are
+processed in order.
+
+## Safe extraction (default)
+
+The default parser does not run a shell. It accepts Rust-generated archives and
+the tested GNU sharutils 4.15.2 text, uuencoded binary, directory, timestamp,
+digest/size-check, gzip, bzip2, and xz forms. It rejects unknown shell commands,
+unsupported syntax, malformed paths, and corrupt members. Archives using other
+shell constructs require the explicit unsafe mode below.
+
+Extracted files are staged until decoding and archive checks succeed. Existing
+files are preserved unless `-c` or `-f` is supplied. File and directory
+operations are rooted at the selected extraction directory; symbolic-link
+components and paths escaping that directory are rejected. Relative symbolic
+link members are supported on Unix.
+
+Safe extraction enforces these limits per invocation, including across input
+files:
+
+| Limit | Maximum |
+|---|---:|
+| Archive line length | 64 KiB |
+| Archive members | 100,000 |
+| Path components | 64 |
+| Expanded bytes per member | 4 GiB |
+| Total expanded bytes | 16 GiB |
+
+Temporary disk space is needed while validating and staging outputs. Split
+archives that have not yet received all parts leave a private state directory
+inside the extraction directory.
 
 ## Options
 
-### `-d`, `--directory=DIR` — unpack into directory `DIR`
-Takes a string argument `DIR`. Input filenames are interpreted relative to the directory where the program was started. This option inserts a `cd <dir>` command at the start of the `shar` text fed to the shell.
+### `-d DIR`, `--directory=DIR`
 
-### `-c`, `--overwrite` — overwrite any pre-existing files
-Passes a `-c` flag to the archive script so that existing files are overwritten.
+Extract into the existing directory `DIR`. Archive member paths are relative to
+that directory.
 
-### `-f`, `--force` — alias for `--overwrite`
-Equivalent to `--overwrite`.
+### `-c`, `--overwrite`; `-f`, `--force`
 
-### `-E`, `--split-at=SPLIT-PAT` — split input on matching lines
-Takes a string argument `SPLIT-PAT`. Isolates each archive placed in the same file and unpacks each in turn, relying on an identifiable terminator line in typical shars.
+Allow replacing existing regular files. An archive's own overwrite setting
+cannot override the safe default.
 
-**Example:** Since many signatures begin with `--` on a line by itself, `--split-at=--` will often skip signatures and the following mail headers.
+### `-E PATTERN`, `--split-at=PATTERN`; `-e`, `--exit-0`
 
-### `-e`, `--exit-0` — split input on `"exit 0"` lines
-*Usage constraint:* must **not** be combined with `--split-at`.
+Treat lines beginning with `PATTERN` as scan boundaries. `-e` uses `exit 0` as
+the boundary. Archive framing is still validated by the safe parser, and
+archives are detected while scanning each segment. `-e` and `-E` are mutually
+exclusive.
 
-Most shell archives end with a line that is exactly `exit 0`. This option is equivalent to `--split-at="exit 0"`.
+### `--unsafe-execute`
 
-### `-D`, `--debug` — debug the shell code
-Emit `set -x` into the script interpreted by the shell to trace execution.
+Run archive commands through the system shell. This executes arbitrary code
+with the current user's permissions; it has no sandbox or path-containment
+protection. The program prints a warning before execution. Use only for
+archives you fully trust.
 
-### `-v`, `--version[=MODE]` — print version and exit
-Print program version to stdout (exit **0**). Optional `MODE` selects license verbosity (first letter examined): `version`, `copyright` *(default)*, or `verbose`.
+### `-D`, `--debug`
 
-### `-h`, `--help` — show usage and exit
+Pass shell tracing to the shell. This option is available only with
+`--unsafe-execute`; safe mode rejects it.
 
-### `-!`, `--more-help` — show usage via pager and exit
+### `-v`, `--version`; `-h`, `--help`
 
-### `-R`, `--save-opts[=FILE]` — save current options to config file `FILE`
+Print version information or usage and exit.
 
-### `-r`, `--load-opts=FILE` — load options from config file `FILE`
-Disabled with `--no-load-opts`. May appear multiple times.
+## Option presets
 
----
+`unshar` reads `$HOME/.sharrc` automatically. If `HOME` names a regular file,
+that file is read directly; if it names a directory, `.sharrc` within it is
+read. Use `-r FILE` / `--load-opts FILE` to add preset files. Presets are
+applied in this order: HOME preset, explicit preset files in command-line
+order, then command-line options. `--no-load-opts` disables all preset loading.
 
-## Presetting / Configuration
+`-R FILE` / `--save-opts FILE` saves the effective safe options to `FILE`.
+Without a file, `-R` / `--save-opts` writes to `$HOME/.sharrc` (or `$HOME`
+itself when it is a file). Supported preset options are `directory`,
+`overwrite`/`force`, `split-at`, and `exit-0`; unsafe execution and debug
+options cannot be enabled by presets.
 
-Any option not marked “not presettable” may be preset from configuration (`rc`/`ini`) files.
-
-- `libopts` searches `$HOME` for configuration data (expanding `HOME` at runtime).  
-- If `$HOME` is a **file**, it is processed directly. If a **directory**, `~/.sharrc` is sought within it.
-
-**Formats:**
-- Basic: `option-name` followed by a value on the same line (separator may be space, `:`, or `=`).  
-- Values may span multiple lines by escaping the newline with `\`.  
-- Multiple programs may share a single file. Common options first; program-specific segments follow and are separated by either:
-
-```ini
-[UNSHAR]
-```
-
-or
-
-```
-<?program unshar>
-```
-
-*(Do not mix these styles in one file.)*
-
-**XML-style compound values:**
-
-```xml
-<option-name>
-   <sub-opt>...&lt;...&gt;...</sub-opt>
-</option-name>
-```
-
-yields an `option-name.sub-opt` string value of:
-
-```
-"...<...>..."
-```
-
-`AutoOpts` does not track suboptions; treat them as hierarchical values. It provides a search facility over the associated name/value list (`optionFindValue`).
-
----
+Preset files support key/value lines separated by whitespace, `:`, or `=`,
+backslash continuations, common options, `[UNSHAR]` or `<?program unshar>`
+sections, and XML-style compound values. The section styles cannot be mixed.
+Preset files are bounded and malformed or unsupported options produce errors
+that identify the file and option.
 
 ## Exit status
 
-One of the following values is returned:
-
-| Code | Name                    | Meaning                                                |
-|-----:|-------------------------|--------------------------------------------------------|
-| 0    | `EXIT_SUCCESS`          | Successful program execution.                          |
-| 1    | `EXIT_FAILURE`          | Error in command usage.                                |
-| 2    | `EXIT_POPEN_PROBLEM`    | Cannot spawn or write to a shell process.              |
-| 3    | `EXIT_CANNOT_CREATE`    | Cannot create output file.                             |
-| 4    | `EXIT_BAD_DIRECTORY`    | Working directory structure is invalid.                |
-| 5    | `EXIT_NOMEM`            | Memory allocation failure.                             |
-| 6    | `EXIT_INVALID`          | Invalid input; no shar file found.                     |
-| 66   | `EX_NOINPUT`            | A specified configuration file could not be loaded.    |
-| 70   | `EX_SOFTWARE`           | `libopts` internal operational error; please report.   |
-
----
-
-## Authors
-
-The `shar` and `unshar` programs are the collective work of many authors. Contributors reported problems, suggested improvements, and submitted code. See the `THANKS` file in the sharutils distribution.
-
----
-
-## Bugs
-
-Please include `sharutils` in the subject line for emailed bug reports; it helps spot the message.
-
----
-
-## See also
-
-- `shar(1)`
+Exit status is zero on success and nonzero for invalid options, unsupported or
+malformed archives, I/O errors, failed integrity checks, or failed shell
+execution.
