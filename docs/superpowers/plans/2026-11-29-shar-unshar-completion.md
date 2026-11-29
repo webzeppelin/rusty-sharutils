@@ -59,11 +59,11 @@
 - Produce `compression::decompress(format: CompressionFormat, input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()>`.
 - Require levels 1 through 9 and return explicit errors for invalid levels, malformed streams, checksum failures, truncation, and I/O failures. The decoder must not consume bytes beyond one compressed member; callers remain responsible for staging output until decompression succeeds and for checking that no unexpected trailing data remains.
 
-- [ ] **Step 1: Add focused tests** for empty and multi-buffer payload round trips in all three formats, invalid levels, truncated input, corrupted checksums, trailing bytes, and GNU-produced streams when the matching GNU tool is installed.
-- [ ] **Step 2: Run `cargo test -p sharutils-core`** and confirm the new compression API tests fail before implementation.
-- [ ] **Step 3: Add the three crates and implement the streaming API** with explicit encoder finalization and decoder errors. Prefer their Rust/bundled backends over requiring separately installed compressor executables; record any unavoidable platform build requirement.
-- [ ] **Step 4: Move existing gzip callers to the new API and remove the in-house DEFLATE implementation** without changing gzip archive behavior.
-- [ ] **Step 5: Run `cargo test -p sharutils-core`** and confirm all round-trip, malformed-input, trailing-data, and available GNU interoperability cases pass.
+- [x] **Step 1: Add focused tests** for empty and multi-buffer payload round trips in all three formats, invalid levels, truncated input, corrupted checksums, trailing bytes, and GNU-produced streams when the matching GNU tool is installed.
+- [x] **Step 2: Run `cargo test -p sharutils-core`** and confirm the new compression API tests fail before implementation.
+- [x] **Step 3: Add the three crates and implement the streaming API** with explicit encoder finalization and decoder errors. Prefer their Rust/bundled backends over requiring separately installed compressor executables; record any unavoidable platform build requirement.
+- [x] **Step 4: Move existing gzip callers to the new API and remove the in-house DEFLATE implementation** without changing gzip archive behavior.
+- [x] **Step 5: Run `cargo test -p sharutils-core`** and confirm all round-trip, malformed-input, trailing-data, and available GNU interoperability cases pass.
 
 ### Task 2: Complete `shar` compression, input-mode, and split behavior
 
@@ -78,12 +78,12 @@
 - Support `-p/--intermix-type` as a per-input mode switch; retain existing single-mode behavior when it is absent.
 - Keep `-l/--whole-size-limit` and `-L/--split-size-limit` distinct: whole-size parts unpack independently; split-size parts are ordered and may span member data.
 
-- [ ] **Step 1: Add CLI tests** for gzip, bzip2, and xz shell extraction; per-file mode changes; size suffix/range validation; output-prefix `%` formatting; and the documented incompatible-option combinations.
-- [ ] **Step 2: Run the targeted `shar` tests** and confirm each new behavior fails before implementation.
-- [ ] **Step 3: Route compression through `sharutils_core::compression`** and emit each compressed member in a format that GNU shell tools can decode, retaining the existing integrity checks and `-P` temporary-file behavior.
-- [ ] **Step 4: Implement intermixed input modes, output-prefix formatting, and the specified whole/split size semantics**; reject invalid combinations before creating output files.
-- [ ] **Step 5: Add regression tests** for compressed archives combined with `-P`, splitting, force-prefix, and vanilla mode; assert supported cases extract correctly and unsupported combinations fail without leaving partial output.
-- [ ] **Step 6: Run `cargo test -p shar --test archive`** and confirm all `shar` archive tests pass.
+- [x] **Step 1: Add CLI tests** for gzip, bzip2, and xz shell extraction; per-file mode changes; size suffix/range validation; output-prefix `%` formatting; and the documented incompatible-option combinations.
+- [x] **Step 2: Run the targeted `shar` tests** and confirm each new behavior fails before implementation.
+- [x] **Step 3: Route compression through `sharutils_core::compression`** and emit each compressed member in a format that GNU shell tools can decode, retaining the existing integrity checks and `-P` temporary-file behavior.
+- [x] **Step 4: Implement intermixed input modes, output-prefix formatting, and the specified whole/split size semantics**; reject invalid combinations before creating output files.
+- [x] **Step 5: Add regression tests** for compressed archives combined with `-P`, splitting, force-prefix, and vanilla mode; assert supported cases extract correctly and unsupported combinations fail without leaving partial output.
+- [x] **Step 6: Run `cargo test -p shar --test archive`** and confirm all `shar` archive tests pass.
 
 ### Task 3: Complete `shar` headers, overwrite policy, and option presets
 

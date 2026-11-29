@@ -21,7 +21,7 @@ struct ArchiveSettings {
     force_prefix: bool,
     no_piping: bool,
     delimiter: String,
-    gzip: bool,
+    compression: Option<sharutils_core::compression::CompressionFormat>,
     compression_level: u8,
 }
 
@@ -35,6 +35,7 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut paths = Vec::new();
     let mut options = true;
+    let mut intermix_type = false;
     let mut args = env::args_os().skip(1);
     let mut encoding = Encoding::Mixed;
     let mut basename = false;
@@ -49,7 +50,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         force_prefix: false,
         no_piping: false,
         delimiter: "SHAR_EOF".into(),
-        gzip: false,
+        compression: None,
         compression_level: 9,
     };
     let mut overwrite = false;
@@ -62,7 +63,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             options = false;
         } else if options && (arg == "--help" || arg == "-h") {
             println!(
-                "Usage: shar [-B|-M|-T] [-VcfFmxDqQPSz] [-C gzip|none] [-g LEVEL] [-d DELIM] [-n NAME] [-s SUBMITTER] [-I FILE] [-o PREFIX] [-l SIZE|-L SIZE] [--] [FILE...]\nCreate a shell archive on standard output or in PREFIX.01.\n-l splits between files; -L may split files; -S reads filenames from standard input."
+                "Usage: shar [-B|-M|-T] [-VcfFmxDqQPSz] [-C gzip|bzip2|xz|none] [-g LEVEL] [-d DELIM] [-n NAME] [-s SUBMITTER] [-I FILE] [-o PREFIX] [-l SIZE|-L SIZE] [--] [FILE...]\nCreate a shell archive on standard output or in PREFIX.01.\n-l splits between files; -L may split files; -S reads filenames from standard input."
             );
             return Ok(());
         } else if options && (arg == "--version" || arg == "-v") {
@@ -100,10 +101,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             checks.force_prefix = true;
         } else if options && arg == "--no-piping" {
             checks.no_piping = true;
+        } else if options && (arg == "-p" || arg == "--intermix-type") {
+            intermix_type = true;
         } else if options && arg == "--gzip" {
-            checks.gzip = true;
+            checks.compression = Some(sharutils_core::compression::CompressionFormat::Gzip);
         } else if options && arg == "--compactor" {
-            checks.gzip = parse_compactor(&args.next().ok_or("compactor requires a value")?)?;
+            checks.compression =
+                parse_compactor(&args.next().ok_or("compactor requires a value")?)?;
         } else if options && (arg == "--level-of-compression" || arg == "--level-for-gzip") {
             checks.compression_level =
                 parse_compression_level(&args.next().ok_or("compression level requires a value")?)?;
@@ -183,7 +187,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|_| options)
             .and_then(|s| s.strip_prefix("--compactor="))
         {
-            checks.gzip = parse_compactor(std::ffi::OsStr::new(value))?;
+            checks.compression = parse_compactor(std::ffi::OsStr::new(value))?;
         } else if let Some(value) = arg.to_str().filter(|_| options).and_then(|s| {
             s.strip_prefix("--level-of-compression=")
                 .or_else(|| s.strip_prefix("--level-for-gzip="))
@@ -204,7 +208,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     'D' => checks.digest = false,
                     'm' => checks.timestamp = false,
                     'S' => input_list = Some(PathBuf::from("-")),
-                    'z' => checks.gzip = true,
+                    'z' => {
+                        checks.compression =
+                            Some(sharutils_core::compression::CompressionFormat::Gzip)
+                    }
+                    'p' => intermix_type = true,
                     'B' => encoding = Encoding::Binary,
                     'M' => encoding = Encoding::Mixed,
                     'T' => encoding = Encoding::Text,
@@ -231,7 +239,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         } else if flag == 'L' {
                             split_size = Some(parse_size(&value)?);
                         } else if flag == 'C' {
-                            checks.gzip = parse_compactor(&value)?;
+                            checks.compression = parse_compactor(&value)?;
                         } else if flag == 'g' {
                             checks.compression_level = parse_compression_level(&value)?;
                         } else if flag == 'n' {
@@ -249,22 +257,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else if options && arg.to_string_lossy().starts_with('-') {
             return Err(format!("unsupported option: {}", arg.to_string_lossy()).into());
         } else {
-            options = false;
-            paths.push(PathBuf::from(arg));
+            paths.push((PathBuf::from(arg), encoding, checks.clone()));
+            if !intermix_type {
+                options = false;
+            }
         }
+    }
+    if intermix_type && vanilla {
+        return Err("intermix-type cannot be combined with vanilla operation".into());
     }
     if vanilla && encoding != Encoding::Text {
         return Err("vanilla operation requires text encoding".into());
     }
-    if vanilla && checks.gzip {
-        return Err("gzip compression cannot be combined with vanilla operation".into());
-    }
-    if checks.gzip && checks.no_piping {
-        return Err("gzip compression with no-piping is not supported".into());
+    if vanilla && checks.compression.is_some() {
+        return Err("compression cannot be combined with vanilla operation".into());
     }
     if vanilla {
         checks.digest = false;
         checks.size = false;
+        for (_, _, file_checks) in &mut paths {
+            file_checks.digest = false;
+            file_checks.size = false;
+        }
     }
     if input_list.is_some() && !paths.is_empty() {
         return Err("input file list cannot be combined with file arguments".into());
@@ -292,7 +306,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         for line in reader.lines() {
             let line = line?;
             if !line.is_empty() {
-                paths.push(PathBuf::from(line));
+                paths.push((PathBuf::from(line), encoding, checks.clone()));
             }
         }
     }
@@ -300,17 +314,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("no input files".into());
     }
     let output: Box<dyn Write> = if let Some(prefix) = output_prefix.as_ref() {
-        if prefix.as_os_str().to_string_lossy().contains('%') {
-            return Err("format strings in output prefixes are not supported".into());
-        }
-        let output = part_path(prefix, 1);
+        let output = part_path(prefix, 1)?;
         let parent = output
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let resolved =
             fs::canonicalize(parent)?.join(output.file_name().ok_or("invalid output prefix")?);
-        for path in &paths {
+        for (path, _, _) in &paths {
             let input = fs::canonicalize(path)?;
             if resolved == input || (input.is_dir() && resolved.starts_with(&input)) {
                 return Err("output archive must not be inside an input directory or overwrite an input file".into());
@@ -369,7 +380,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         out.write_all(header.as_bytes())?;
         ArchiveOutput::Single(out)
     };
-    for path in paths {
+    for (path, file_encoding, file_checks) in paths {
         let name = if basename {
             match path.file_name() {
                 Some(name) => PathBuf::from(name),
@@ -379,7 +390,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             path.clone()
         };
-        archive_path(&path, &name, &mut out, encoding, &checks)?;
+        archive_path(&path, &name, &mut out, file_encoding, &file_checks)?;
     }
     out.finish()?;
     Ok(())
@@ -401,11 +412,15 @@ fn custom_delimiter(value: &std::ffi::OsStr) -> Result<String, String> {
     Ok(format!("_{value}_"))
 }
 
-fn parse_compactor(value: &std::ffi::OsStr) -> Result<bool, String> {
+fn parse_compactor(
+    value: &std::ffi::OsStr,
+) -> Result<Option<sharutils_core::compression::CompressionFormat>, String> {
     match value.to_str() {
-        Some("gzip") => Ok(true),
-        Some("none") => Ok(false),
-        _ => Err("unsupported compactor (supported: gzip, none)".into()),
+        Some("gzip") => Ok(Some(sharutils_core::compression::CompressionFormat::Gzip)),
+        Some("bzip2") => Ok(Some(sharutils_core::compression::CompressionFormat::Bzip2)),
+        Some("xz") => Ok(Some(sharutils_core::compression::CompressionFormat::Xz)),
+        Some("none") => Ok(None),
+        _ => Err("unsupported compactor (supported: gzip, bzip2, xz, none)".into()),
     }
 }
 
@@ -416,7 +431,7 @@ fn parse_compression_level(value: &std::ffi::OsStr) -> Result<u8, String> {
         .parse()
         .map_err(|_| "invalid compression level")?;
     if !(1..=9).contains(&level) {
-        return Err("gzip compression level must be 1 through 9".into());
+        return Err("compression level must be 1 through 9".into());
     }
     Ok(level)
 }
@@ -447,10 +462,77 @@ fn parse_size(value: &std::ffi::OsStr) -> Result<u64, String> {
     Ok(size)
 }
 
-fn part_path(prefix: &Path, part: u64) -> PathBuf {
+fn part_path(prefix: &Path, part: u64) -> io::Result<PathBuf> {
+    if let Some(value) = prefix.to_str() {
+        if value.contains('%') {
+            return format_part_path(value, part).map(PathBuf::from);
+        }
+    } else if prefix.as_os_str().to_string_lossy().contains('%') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "formatted output prefix must be UTF-8",
+        ));
+    }
     let mut name = prefix.as_os_str().to_os_string();
     name.push(format!(".{part:02}"));
-    PathBuf::from(name)
+    Ok(PathBuf::from(name))
+}
+
+fn format_part_path(format: &str, part: u64) -> io::Result<String> {
+    let mut output = String::new();
+    let mut chars = format.chars().peekable();
+    let mut conversions = 0;
+    while let Some(character) = chars.next() {
+        if character != '%' {
+            output.push(character);
+            continue;
+        }
+        let zero_pad = chars.peek() == Some(&'0');
+        if zero_pad {
+            chars.next();
+        }
+        let mut width = 0usize;
+        while let Some(digit) = chars.peek().and_then(|value| value.to_digit(10)) {
+            chars.next();
+            width = width
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(digit as usize))
+                .filter(|value| *value <= 32)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "output prefix width is too large",
+                    )
+                })?;
+        }
+        if chars.next() != Some('d') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output prefix must contain one decimal conversion",
+            ));
+        }
+        conversions += 1;
+        if conversions > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output prefix may contain only one decimal conversion",
+            ));
+        }
+        if zero_pad {
+            output.push_str(&format!("{part:0width$}"));
+        } else if width == 0 {
+            output.push_str(&part.to_string());
+        } else {
+            output.push_str(&format!("{part:width$}"));
+        }
+    }
+    if conversions == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output prefix must contain one decimal conversion",
+        ));
+    }
+    Ok(output)
 }
 
 enum ArchiveOutput {
@@ -518,7 +600,7 @@ impl ArchiveOutput {
                     let output = OpenOptions::new()
                         .write(true)
                         .create_new(true)
-                        .open(part_path(&split.prefix, split.part))?;
+                        .open(part_path(&split.prefix, split.part)?)?;
                     split.writer = BufWriter::new(Box::new(output));
                     split.writer.write_all(split.header.as_bytes())?;
                     split.current_size = split.header.len() as u64;
@@ -575,7 +657,7 @@ impl ArchiveOutput {
                             OpenOptions::new()
                                 .write(true)
                                 .create_new(true)
-                                .open(part_path(&chunked.prefix, number))?,
+                                .open(part_path(&chunked.prefix, number)?)?,
                         ));
                     }
                     chunked.writer.write_all(header.as_bytes())?;
@@ -695,7 +777,7 @@ fn archive_entry(
         )?;
         writeln!(out, "if [ ! -e {quoted} ] || [ \"${{1-}}\" = -c ]; then")?;
         let mut file = File::open(path)?;
-        let use_text = if checks.gzip {
+        let use_text = if checks.compression.is_some() {
             false
         } else {
             match encoding {
@@ -734,9 +816,10 @@ fn archive_entry(
             write_text(&mut reader, out)?;
             writeln!(out, "{}", checks.delimiter)?;
         } else {
-            let mut compressed = if checks.gzip {
+            let mut compressed = if let Some(format) = checks.compression {
                 let mut temp = TemporaryFile::new()?;
-                sharutils_core::gzip::compress(
+                sharutils_core::compression::compress(
+                    format,
                     &mut reader,
                     &mut temp.file,
                     checks.compression_level,
@@ -746,42 +829,73 @@ fn archive_entry(
             } else {
                 None
             };
-            let mut input: &mut dyn Read = match compressed.as_mut() {
+            let input: &mut dyn Read = match compressed.as_mut() {
                 Some(temp) => &mut temp.file,
                 None => &mut reader,
             };
-            if checks.force_prefix {
-                if checks.no_piping {
-                    return Err(
-                        "force-prefix with binary encoding and no-piping is not supported".into(),
-                    );
-                }
-                if checks.gzip {
+            if checks.no_piping {
+                if checks.force_prefix {
+                    let encoded_temp = script_temp_path("encoded");
+                    write_temp_guard(out, &encoded_temp)?;
+                    writeln!(out, "sed 's/^X//' <<{delimiter} > {encoded_temp}")?;
+                    write_uuencoded(input, out, true)?;
+                    writeln!(out, "{}", checks.delimiter)?;
+                    if let Some(format) = checks.compression {
+                        let compressed_temp = script_temp_path("compressed");
+                        write_temp_guard(out, &compressed_temp)?;
+                        writeln!(out, "uudecode -o {compressed_temp} < {encoded_temp}")?;
+                        writeln!(
+                            out,
+                            "{} -dc {compressed_temp} > {quoted}",
+                            compression_program(format)
+                        )?;
+                        writeln!(out, "rm -f {encoded_temp} {compressed_temp}")?;
+                    } else {
+                        writeln!(out, "uudecode -o {quoted} < {encoded_temp}")?;
+                        writeln!(out, "rm -f {encoded_temp}")?;
+                    }
+                } else if let Some(format) = checks.compression {
+                    let compressed_temp = script_temp_path("compressed");
+                    write_temp_guard(out, &compressed_temp)?;
+                    writeln!(out, "uudecode -o {compressed_temp} <<{delimiter}")?;
+                    write_uuencoded(input, out, false)?;
+                    writeln!(out, "{}", checks.delimiter)?;
                     writeln!(
                         out,
-                        "sed 's/^X//' <<{delimiter} | uudecode -o - | gzip -dc > {quoted}"
+                        "{} -dc {compressed_temp} > {quoted}",
+                        compression_program(format)
+                    )?;
+                    writeln!(out, "rm -f {compressed_temp}")?;
+                } else {
+                    writeln!(out, "uudecode -o {quoted} <<{delimiter}")?;
+                    write_uuencoded(input, out, false)?;
+                    writeln!(out, "{}", checks.delimiter)?;
+                }
+            } else if checks.force_prefix {
+                if let Some(format) = checks.compression {
+                    writeln!(
+                        out,
+                        "sed 's/^X//' <<{delimiter} | uudecode -o - | {} -dc > {quoted}",
+                        compression_program(format)
                     )?;
                 } else {
                     writeln!(out, "sed 's/^X//' <<{delimiter} | uudecode -o {quoted}")?;
                 }
-                let mut prefixed = PrefixWriter {
-                    output: &mut *out,
-                    beginning: true,
-                };
-                sharutils_core::write_uuencode_header(&mut prefixed, 0o600, "data", false, false)?;
-                sharutils_core::encode(&mut input, &mut prefixed, false)?;
-                sharutils_core::write_uuencode_trailer(&mut prefixed, false)?;
             } else {
-                if checks.gzip {
-                    writeln!(out, "uudecode -o - <<{delimiter} | gzip -dc > {quoted}")?;
+                if let Some(format) = checks.compression {
+                    writeln!(
+                        out,
+                        "uudecode -o - <<{delimiter} | {} -dc > {quoted}",
+                        compression_program(format)
+                    )?;
                 } else {
                     writeln!(out, "uudecode -o {quoted} <<{delimiter}")?;
                 }
-                sharutils_core::write_uuencode_header(out, 0o600, "data", false, false)?;
-                sharutils_core::encode(&mut input, out, false)?;
-                sharutils_core::write_uuencode_trailer(out, false)?;
             }
-            writeln!(out, "{}", checks.delimiter)?;
+            if !checks.no_piping {
+                write_uuencoded(input, out, checks.force_prefix)?;
+                writeln!(out, "{}", checks.delimiter)?;
+            }
         }
         if checks.size {
             writeln!(out, "# sharutils-size {}", reader.size)?;
@@ -837,6 +951,50 @@ fn archive_entry(
         return Err(format!("unsupported file type: {name}").into());
     }
     Ok(())
+}
+
+fn compression_program(format: sharutils_core::compression::CompressionFormat) -> &'static str {
+    match format {
+        sharutils_core::compression::CompressionFormat::Gzip => "gzip",
+        sharutils_core::compression::CompressionFormat::Bzip2 => "bzip2",
+        sharutils_core::compression::CompressionFormat::Xz => "xz",
+    }
+}
+
+fn script_temp_path(suffix: &str) -> String {
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    shell_quote(&format!(
+        "./_shar_{}_{}_{suffix}",
+        std::process::id(),
+        sequence
+    ))
+}
+
+fn write_temp_guard(output: &mut impl Write, path: &str) -> io::Result<()> {
+    writeln!(
+        output,
+        "if [ -e {path} ] || [ -L {path} ]; then echo 'refusing existing temporary file' >&2; exit 1; fi"
+    )
+}
+
+fn write_uuencoded(
+    mut input: &mut dyn Read,
+    output: &mut impl Write,
+    force_prefix: bool,
+) -> io::Result<()> {
+    if force_prefix {
+        let mut prefixed = PrefixWriter {
+            output,
+            beginning: true,
+        };
+        sharutils_core::write_uuencode_header(&mut prefixed, 0o600, "data", false, false)?;
+        sharutils_core::encode(&mut input, &mut prefixed, false)?;
+        sharutils_core::write_uuencode_trailer(&mut prefixed, false)
+    } else {
+        sharutils_core::write_uuencode_header(output, 0o600, "data", false, false)?;
+        sharutils_core::encode(&mut input, output, false)?;
+        sharutils_core::write_uuencode_trailer(output, false)
+    }
 }
 
 struct PrefixWriter<W> {

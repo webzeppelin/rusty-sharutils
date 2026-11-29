@@ -480,16 +480,28 @@ fn force_prefix_protects_uuencoded_records() {
 }
 
 #[test]
-fn force_prefix_and_no_piping_reject_binary_members() {
+fn force_prefix_and_no_piping_support_binary_members() {
+    if Command::new("uudecode").arg("--version").output().is_err() {
+        eprintln!("skipping binary extraction: uudecode is not installed");
+        return;
+    }
+
     let dir = TestDir::new();
+    let output = dir.0.join("output");
+    fs::create_dir(&output).unwrap();
     fs::write(dir.0.join("file"), b"\0binary\n").unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
         .current_dir(&dir.0)
         .args(["-BFP", "file"])
         .output()
         .unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("no-piping"));
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join("file")).unwrap(), b"\0binary\n");
 }
 
 #[test]
@@ -815,6 +827,38 @@ fn vanilla_rejects_binary_encoding() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+}
+
+#[test]
+fn vanilla_rejects_compression() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"plain\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-V", "--compactor=xz", "file"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn vanilla_mode_disables_per_file_integrity_checks() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"plain\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-V", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    let script = String::from_utf8(archive.stdout).unwrap();
+    assert!(!script.contains("sharutils-size"));
+    assert!(!script.contains("sharutils-md5"));
 }
 
 #[test]
@@ -1258,4 +1302,185 @@ fn gnu_unshar_extracts_whole_file_parts_out_of_order() {
         fs::read(target.join("b")).unwrap(),
         b"abcdefghi\n".repeat(500)
     );
+}
+
+#[test]
+fn bzip2_and_xz_compactors_create_shell_extractable_archives() {
+    for tool in ["uudecode", "bzip2", "xz"] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            eprintln!("skipping compressed extraction: {tool} is not installed");
+            return;
+        }
+    }
+
+    let dir = TestDir::new();
+    let source = dir.0.join("src");
+    let target = dir.0.join("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let content = b"compressed member\n".repeat(400);
+    fs::write(source.join("file"), &content).unwrap();
+
+    for compactor in ["bzip2", "xz"] {
+        let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&source)
+            .args(["--compactor", compactor, "file"])
+            .output()
+            .unwrap();
+        assert!(
+            archive.status.success(),
+            "{compactor}: {}",
+            String::from_utf8_lossy(&archive.stderr)
+        );
+        extract(&archive.stdout, &target, false);
+        assert_eq!(fs::read(target.join("file")).unwrap(), content);
+        fs::remove_file(target.join("file")).unwrap();
+    }
+}
+
+#[test]
+fn intermix_type_applies_encoding_and_compression_options_to_following_files() {
+    for tool in ["uudecode", "xz"] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            eprintln!("skipping per-file compression test: {tool} is not installed");
+            return;
+        }
+    }
+
+    let dir = TestDir::new();
+    let source = dir.0.join("src");
+    let target = dir.0.join("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("binary"), b"\0\xffbinary").unwrap();
+    fs::write(source.join("text"), b"plain text\n").unwrap();
+
+    for option in ["-p", "--intermix-type"] {
+        let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&source)
+            .args([
+                option,
+                "-B",
+                "--compactor=xz",
+                "binary",
+                "-T",
+                "--compactor=none",
+                "text",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            archive.status.success(),
+            "{}",
+            String::from_utf8_lossy(&archive.stderr)
+        );
+        extract(&archive.stdout, &target, false);
+        assert_eq!(fs::read(target.join("binary")).unwrap(), b"\0\xffbinary");
+        assert_eq!(fs::read(target.join("text")).unwrap(), b"plain text\n");
+        fs::remove_file(target.join("binary")).unwrap();
+        fs::remove_file(target.join("text")).unwrap();
+    }
+}
+
+#[test]
+fn output_prefix_formats_the_part_number() {
+    for tool in ["uudecode", "xz"] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            eprintln!("skipping compressed split test: {tool} is not installed");
+            return;
+        }
+    }
+
+    let dir = TestDir::new();
+    let source = dir.0.join("src");
+    let target = dir.0.join("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let mut state = 0x1234_5678u32;
+    let first: Vec<_> = (0..6000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let second: Vec<_> = first.iter().map(|byte| !*byte).collect();
+    fs::write(source.join("first"), &first).unwrap();
+    fs::write(source.join("second"), &second).unwrap();
+
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&source)
+        .args([
+            "-B",
+            "-l8K",
+            "-o",
+            "part-%02d",
+            "--compactor=xz",
+            "first",
+            "second",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    assert!(source.join("part-02").exists());
+    for number in ["01", "02"] {
+        let archive = fs::read(source.join(format!("part-{number}"))).unwrap();
+        extract(&archive, &target, false);
+    }
+    assert_eq!(fs::read(target.join("first")).unwrap(), first);
+    assert_eq!(fs::read(target.join("second")).unwrap(), second);
+}
+
+#[test]
+fn malformed_output_prefix_formats_are_rejected_before_output_creation() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+    for prefix in ["bad-%s", "bad-%d-%d", "bad-%999d"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&dir.0)
+            .args(["-o", prefix, "file"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn compressed_archives_support_no_piping() {
+    for tool in ["uudecode", "xz"] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            eprintln!("skipping no-piping compression test: {tool} is not installed");
+            return;
+        }
+    }
+
+    let dir = TestDir::new();
+    let source = dir.0.join("src");
+    let target = dir.0.join("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let content = b"no-piping compressed member\n".repeat(200);
+    fs::write(source.join("file"), &content).unwrap();
+    for options in [["-P", "--compactor=xz"], ["-FP", "--compactor=xz"]] {
+        let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&source)
+            .args(options)
+            .arg("file")
+            .output()
+            .unwrap();
+        assert!(
+            archive.status.success(),
+            "{}",
+            String::from_utf8_lossy(&archive.stderr)
+        );
+        extract(&archive.stdout, &target, false);
+        assert_eq!(fs::read(target.join("file")).unwrap(), content);
+        fs::remove_file(target.join("file")).unwrap();
+    }
 }
