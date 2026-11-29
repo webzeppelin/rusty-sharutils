@@ -1296,4 +1296,15 @@ mod tests {
         assert_eq!(output.bytes, input);
         assert_eq!(output.write_calls, input.len().div_ceil(45));
     }
+
+    #[test]
+    fn preserves_classic_output_when_a_later_record_is_invalid() {
+        let encoded = b"begin 644 payload.bin\n#0V%T\nshort\n";
+        let mut reader = std::io::Cursor::new(encoded);
+        let header = uudecode::read_header(&mut reader).unwrap();
+        let mut output = Vec::new();
+
+        assert!(uudecode::decode_body(&mut reader, &header, &mut output).is_err());
+        assert_eq!(output, b"Cat");
+    }
 }

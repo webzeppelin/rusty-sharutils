@@ -89,7 +89,6 @@ pub fn decode_body<R: BufRead, W: Write>(
 
 fn decode_uu_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> io::Result<()> {
     let mut line = Vec::new();
-    let mut decoded_line = [0u8; 45];
 
     loop {
         if !read_body_line_into(reader, &mut line)? {
@@ -116,25 +115,20 @@ fn decode_uu_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> io::R
             return Err(invalid_data("short classic uuencode data line"));
         }
 
-        let mut remaining = count;
-        let mut decoded_len = 0;
-        for quartet in line[1..encoded_len + 1].chunks_exact(4) {
-            let a = decode_uu_character(quartet[0]) as u16;
-            let b = decode_uu_character(quartet[1]) as u16;
-            let c = decode_uu_character(quartet[2]) as u16;
-            let d = decode_uu_character(quartet[3]) as u16;
-            let decoded = [
-                ((a << 2) | (b >> 4)) as u8,
-                ((b << 4) | (c >> 2)) as u8,
-                ((c << 6) | d) as u8,
-            ];
-            let bytes_to_write = remaining.min(3);
-            decoded_line[decoded_len..decoded_len + bytes_to_write]
-                .copy_from_slice(&decoded[..bytes_to_write]);
-            decoded_len += bytes_to_write;
-            remaining -= bytes_to_write;
+        let mut encoded_index = 1;
+        let mut decoded_index = 0;
+        for _ in 0..encoded_len / 4 {
+            let a = decode_uu_character(line[encoded_index]);
+            let b = decode_uu_character(line[encoded_index + 1]);
+            let c = decode_uu_character(line[encoded_index + 2]);
+            let d = decode_uu_character(line[encoded_index + 3]);
+            line[decoded_index] = (a << 2) | (b >> 4);
+            line[decoded_index + 1] = ((b & 0x0f) << 4) | (c >> 2);
+            line[decoded_index + 2] = ((c & 0x03) << 6) | d;
+            encoded_index += 4;
+            decoded_index += 3;
         }
-        output.write_all(&decoded_line[..decoded_len])?;
+        output.write_all(&line[..count])?;
     }
 }
 
@@ -158,6 +152,15 @@ fn decode_base64_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> i
             return Err(invalid_data("data follows base64 padding"));
         }
 
+        if pending.is_empty() && line.len().is_multiple_of(4) {
+            let (decoded_len, line_padded) = decode_base64_in_place(&mut line)?;
+            if decoded_len > 0 {
+                output.write_all(&line[..decoded_len])?;
+            }
+            padded = line_padded;
+            continue;
+        }
+
         pending.extend_from_slice(&line);
         let complete_len = pending.len() / 4 * 4;
         if complete_len > 0 {
@@ -170,6 +173,49 @@ fn decode_base64_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> i
             pending.drain(..complete_len);
         }
     }
+}
+
+fn decode_base64_in_place(input: &mut Vec<u8>) -> io::Result<(usize, bool)> {
+    if !input.len().is_multiple_of(4) {
+        return Err(invalid_data("incomplete base64 quartet"));
+    }
+
+    let mut output_len = 0;
+    let mut padded = false;
+    for (index, input_index) in (0..input.len()).step_by(4).enumerate() {
+        let last = index + 1 == input.len() / 4;
+        let first = input[input_index];
+        let second = input[input_index + 1];
+        let third = input[input_index + 2];
+        let fourth = input[input_index + 3];
+        let a = base64_value(first).ok_or_else(|| invalid_data("invalid base64 data"))?;
+        let b = base64_value(second).ok_or_else(|| invalid_data("invalid base64 data"))?;
+        input[output_len] = (a << 2) | (b >> 4);
+        output_len += 1;
+
+        match third {
+            b'=' if fourth == b'=' && last => padded = true,
+            b'=' => return Err(invalid_data("invalid base64 padding")),
+            byte => {
+                let c = base64_value(byte).ok_or_else(|| invalid_data("invalid base64 data"))?;
+                input[output_len] = (b << 4) | (c >> 2);
+                output_len += 1;
+                match fourth {
+                    b'=' if last => padded = true,
+                    b'=' => return Err(invalid_data("invalid base64 padding")),
+                    byte => {
+                        let d = base64_value(byte)
+                            .ok_or_else(|| invalid_data("invalid base64 data"))?;
+                        input[output_len] = (c << 6) | d;
+                        output_len += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    input.truncate(output_len);
+    Ok((output_len, padded))
 }
 
 fn read_body_line_into<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<bool> {

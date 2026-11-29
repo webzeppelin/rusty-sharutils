@@ -57,7 +57,7 @@ Small-input timings are dominated by process startup.
 - Run the release benchmark with GNU sharutils 4.15.2 and compare all 12 operation/format/size scenarios to the baseline.
 - Confirm generated output remains byte-compatible and report observed large-payload changes without treating host-specific timings as guarantees.
 
-## Results
+## First-Pass Results
 
 The 9-pair release benchmark after the changes produced these 1 MiB medians:
 
@@ -79,3 +79,42 @@ compatibility tests. Strict workspace Clippy reports two pre-existing
 `sharutils-core` lints in the option parser (`unnecessary_map_or` and
 `manual_strip`); neither location is changed by this work. Clippy passes with
 those two lints allowed and all other warnings denied.
+
+## Follow-up: Decoder Ratios
+
+The reported 1 MiB classic decoder ratio below 1 reproduced locally (4.523 ms
+Rust vs. 4.146 ms GNU in a 9-pair run). Adding a second output staging buffer
+on top of the CLI's existing `BufWriter` reduced sink calls in a direct-writer
+test but did not improve the command benchmark, so that extra copy was removed.
+
+The GNU classic decoder transforms quartets directly into buffered output.
+The Rust classic loop had built a temporary three-byte array, copied it into a
+second line buffer, and computed a per-quartet remaining-byte count. It now
+decodes directly into the reusable input-line vector. The Base64 fast path
+similarly decodes complete, quartet-aligned lines in place, avoiding a
+per-line decoded vector and pending-buffer copy; the existing fallback remains
+for lines whose wrapping splits a quartet.
+
+The final 15-pair release benchmark produced positive Rust/GNU ratios in all
+12 scenarios:
+
+| Operation | Format | Payload | Rust median | GNU median | Ratio |
+|---|---|---:|---:|---:|---:|
+| uuencode | classic | 1 KiB | 0.920 ms | 1.467 ms | 1.594 |
+| uudecode | classic | 1 KiB | 0.903 ms | 1.563 ms | 1.731 |
+| uuencode | Base64 | 1 KiB | 0.832 ms | 1.430 ms | 1.719 |
+| uudecode | Base64 | 1 KiB | 0.912 ms | 1.501 ms | 1.646 |
+| uuencode | classic | 10 KiB | 0.845 ms | 1.478 ms | 1.749 |
+| uudecode | classic | 10 KiB | 0.945 ms | 1.547 ms | 1.637 |
+| uuencode | Base64 | 10 KiB | 0.847 ms | 1.466 ms | 1.732 |
+| uudecode | Base64 | 10 KiB | 0.936 ms | 1.527 ms | 1.631 |
+| uuencode | classic | 1 MiB | 2.959 ms | 3.891 ms | 1.315 |
+| uudecode | classic | 1 MiB | 3.615 ms | 4.049 ms | 1.120 |
+| uuencode | Base64 | 1 MiB | 3.048 ms | 3.915 ms | 1.284 |
+| uudecode | Base64 | 1 MiB | 4.419 ms | 4.543 ms | 1.028 |
+
+These are host-specific measurements, not guarantees; the 1 MiB Base64
+decoder lead is narrow and can vary with system load.
+A fresh 9-pair run also measured positive ratios in all 12 scenarios,
+including 1 MiB classic decode at 3.685 ms Rust vs. 4.013 ms GNU (1.089),
+and Base64 decode at 4.186 ms vs. 4.562 ms (1.090).
