@@ -28,6 +28,9 @@ struct Options {
     runs: usize,
     rust_uuencode: PathBuf,
     rust_uudecode: PathBuf,
+    archives: bool,
+    rust_shar: PathBuf,
+    rust_unshar: PathBuf,
 }
 
 enum Action {
@@ -107,6 +110,9 @@ fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<Action, Str
     let mut runs = DEFAULT_RUNS;
     let mut rust_uuencode = release_dir.join(executable_name("uuencode"));
     let mut rust_uudecode = release_dir.join(executable_name("uudecode"));
+    let mut rust_shar = release_dir.join(executable_name("shar"));
+    let mut rust_unshar = release_dir.join(executable_name("unshar"));
+    let mut archives = false;
     let mut args = args.into_iter();
 
     while let Some(argument) = args.next() {
@@ -137,6 +143,19 @@ fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<Action, Str
                     .map(PathBuf::from)
                     .ok_or_else(|| "--rust-uudecode requires a path".to_string())?;
             }
+            Some("--archives") => archives = true,
+            Some("--rust-shar") => {
+                rust_shar = args
+                    .next()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| "--rust-shar requires a path".to_string())?;
+            }
+            Some("--rust-unshar") => {
+                rust_unshar = args
+                    .next()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| "--rust-unshar requires a path".to_string())?;
+            }
             Some(option) => return Err(format!("unknown option: {option}")),
             None => return Err("options must be valid UTF-8".to_string()),
         }
@@ -146,6 +165,9 @@ fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<Action, Str
         runs,
         rust_uuencode,
         rust_uudecode,
+        archives,
+        rust_shar,
+        rust_unshar,
     }))
 }
 
@@ -162,13 +184,16 @@ fn executable_name(name: &str) -> OsString {
 
 fn print_help() {
     println!(
-        "Usage: performance-benchmarks [--runs N] [--rust-uuencode PATH] [--rust-uudecode PATH]\n\
+        "Usage: performance-benchmarks [--runs N] [--rust-uuencode PATH] [--rust-uudecode PATH] [--archives] [--rust-shar PATH] [--rust-unshar PATH]\n\
          \n\
          Compare Rust uuencode/uudecode with GNU sharutils 4.15.2.\n\
          Payload sizes: 1024 (1 KiB), 10240 (10 KiB), and 1048576 (1024 KiB) bytes.\n\
          Two warmup pairs precede measured runs; --runs N sets measured paired runs (minimum 3, default 9).\n\
          --rust-uuencode PATH     Rust release uuencode executable.\n\
          --rust-uudecode PATH     Rust release uudecode executable.\n\
+         --archives               Include mixed and gzip shar/unshar comparisons.\n\
+         --rust-shar PATH         Rust release shar executable.\n\
+         --rust-unshar PATH       Rust release unshar executable.\n\
          CSV columns include payload_bytes, median/min/max milliseconds,\n\
          MiB/s throughput, and rust_speedup_vs_gnu."
     );
@@ -189,9 +214,23 @@ fn run_benchmarks(options: Options) -> BenchResult<()> {
         )
         .into());
     }
+    if options.archives && !options.rust_shar.is_file() {
+        return Err(format!("Rust shar executable not found at {:?}", options.rust_shar).into());
+    }
+    if options.archives && !options.rust_unshar.is_file() {
+        return Err(format!(
+            "Rust unshar executable not found at {:?}",
+            options.rust_unshar
+        )
+        .into());
+    }
 
     require_gnu_tool("uuencode")?;
     require_gnu_tool("uudecode")?;
+    if options.archives {
+        require_gnu_tool("shar")?;
+        require_gnu_tool("unshar")?;
+    }
 
     let temp_dir = TempDir::new()?;
     let mut rows = Vec::new();
@@ -267,6 +306,139 @@ fn run_benchmarks(options: Options) -> BenchResult<()> {
                 &gnu_decode_samples,
             )?);
         }
+        if options.archives {
+            benchmark_archives(&options, temp_dir.path(), size_name, &payload, &mut rows)?;
+        }
+    }
+
+    fn benchmark_archives(
+        options: &Options,
+        root: &Path,
+        size_name: &str,
+        payload: &[u8],
+        rows: &mut Vec<String>,
+    ) -> BenchResult<()> {
+        let input_name = format!("{size_name}.input");
+        let rust_shar = fs::canonicalize(&options.rust_shar)?;
+        for (format, gzip) in [("mixed", false), ("gzip", true)] {
+            let rust_archive = root.join(format!("{size_name}-{format}-rust.shar"));
+            let gnu_archive = root.join(format!("{size_name}-{format}-gnu.shar"));
+            let (rust_samples, gnu_samples) = collect_samples(
+                options.runs,
+                || {
+                    run_shar(
+                        rust_shar.as_os_str(),
+                        false,
+                        root,
+                        &input_name,
+                        &rust_archive,
+                        gzip,
+                    )
+                },
+                || {
+                    run_shar(
+                        OsStr::new("shar"),
+                        true,
+                        root,
+                        &input_name,
+                        &gnu_archive,
+                        gzip,
+                    )
+                },
+            )?;
+            rows.push(format_csv_row(
+                "shar",
+                format,
+                payload.len(),
+                options.runs,
+                &rust_samples,
+                &gnu_samples,
+            )?);
+
+            let rust_dir = root.join(format!("{size_name}-{format}-rust-extracted"));
+            let gnu_dir = root.join(format!("{size_name}-{format}-gnu-extracted"));
+            let native_dir = root.join(format!("{size_name}-{format}-gnu-native"));
+            fs::create_dir(&rust_dir)?;
+            fs::create_dir(&gnu_dir)?;
+            fs::create_dir(&native_dir)?;
+            let (rust_samples, gnu_samples) = collect_samples(
+                options.runs,
+                || run_unshar(options.rust_unshar.as_os_str(), &rust_archive, &rust_dir),
+                || run_unshar(OsStr::new("unshar"), &rust_archive, &gnu_dir),
+            )?;
+            require_payload(
+                &rust_dir.join(&input_name),
+                payload,
+                "Rust unshar",
+                payload.len(),
+            )?;
+            require_payload(
+                &gnu_dir.join(&input_name),
+                payload,
+                "GNU unshar",
+                payload.len(),
+            )?;
+            run_unshar(OsStr::new("unshar"), &gnu_archive, &native_dir)?;
+            require_payload(
+                &native_dir.join(&input_name),
+                payload,
+                "GNU shar/unshar",
+                payload.len(),
+            )?;
+            rows.push(format_csv_row(
+                "unshar",
+                format,
+                payload.len(),
+                options.runs,
+                &rust_samples,
+                &gnu_samples,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn run_shar(
+        program: &OsStr,
+        gnu: bool,
+        cwd: &Path,
+        input: &str,
+        output: &Path,
+        gzip: bool,
+    ) -> BenchResult<Duration> {
+        let mut command = Command::new(program);
+        command
+            .current_dir(cwd)
+            .stdout(Stdio::from(File::create(output)?))
+            .stderr(Stdio::piped());
+        if gnu {
+            command.arg("-q");
+        }
+        if gzip {
+            command.arg("-z");
+        }
+        command.arg(input);
+        let start = Instant::now();
+        let result = command.output()?;
+        let elapsed = start.elapsed();
+        if !result.status.success() {
+            return Err(format!(
+                "command {program:?} failed with {}: {}",
+                result.status,
+                String::from_utf8_lossy(&result.stderr)
+            )
+            .into());
+        }
+        Ok(elapsed)
+    }
+
+    fn run_unshar(program: &OsStr, archive: &Path, directory: &Path) -> BenchResult<Duration> {
+        let args = [
+            OsString::from("-c"),
+            OsString::from("-d"),
+            directory.as_os_str().to_os_string(),
+            archive.as_os_str().to_os_string(),
+        ];
+        run_process(program, &args, Stdio::null())
     }
 
     println!("{CSV_HEADER}");

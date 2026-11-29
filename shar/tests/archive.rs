@@ -1,0 +1,1261 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "rusty-shar-test-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn extract(script: &[u8], dir: &Path, overwrite: bool) {
+    let mut command = Command::new("sh");
+    command.current_dir(dir).stdin(Stdio::piped());
+    if overwrite {
+        command.args(["-s", "--", "-c"]);
+    }
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(script).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn shell_archive_restores_text_binary_and_nested_paths() {
+    if Command::new("uudecode").arg("--version").output().is_err() {
+        eprintln!("skipping binary extraction: uudecode is not installed");
+        return;
+    }
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir_all(input.join("nested")).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("nested/text file"), b"hello\n_SHAR_EOF_\n").unwrap();
+    fs::write(input.join("nested/binary"), b"\0\xffbinary\nno newline").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .arg("nested")
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    extract(&archive.stdout, &output, false);
+    assert_eq!(
+        fs::read(output.join("nested/text file")).unwrap(),
+        b"hello\n_SHAR_EOF_\n"
+    );
+    assert_eq!(
+        fs::read(output.join("nested/binary")).unwrap(),
+        b"\0\xffbinary\nno newline"
+    );
+}
+
+#[test]
+fn gnu_unshar_extracts_rust_archive() {
+    let version = match Command::new("unshar").arg("--version").output() {
+        Ok(version) => version,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping GNU compatibility: unshar is not installed");
+            return;
+        }
+        Err(error) => panic!("cannot run unshar: {error}"),
+    };
+    if !String::from_utf8_lossy(&version.stdout)
+        .lines()
+        .any(|line| line.contains("(GNU sharutils)") && line.ends_with("4.15.2"))
+    {
+        eprintln!("skipping GNU compatibility: expected GNU sharutils 4.15.2");
+        return;
+    }
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("file name"), b"GNU compatibility\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .arg("file name")
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    let archive_path = dir.0.join("archive.sh");
+    fs::write(&archive_path, archive.stdout).unwrap();
+    let extracted = Command::new("unshar")
+        .current_dir(&output)
+        .arg(&archive_path)
+        .output()
+        .unwrap();
+    assert!(
+        extracted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&extracted.stderr)
+    );
+    assert_eq!(
+        fs::read(output.join("file name")).unwrap(),
+        b"GNU compatibility\n"
+    );
+}
+
+#[test]
+fn archive_name_and_submitter_are_documented_without_changing_extraction() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("file"), b"content\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args([
+            "--archive-name=release",
+            "-s",
+            "author@example",
+            "-x",
+            "file",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    let script = String::from_utf8(archive.stdout.clone()).unwrap();
+    assert!(script.contains("# Archive-name: release\n"));
+    assert!(script.contains("# Submitted-by: author@example\n"));
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join("file")).unwrap(), b"content\n");
+    let unshar = PathBuf::from(env!("CARGO_BIN_EXE_shar")).with_file_name("unshar");
+    if unshar.is_file() {
+        fs::remove_file(output.join("file")).unwrap();
+        let mut child = Command::new(unshar)
+            .current_dir(&output)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&archive.stdout)
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(output.join("file")).unwrap(), b"content\n");
+    }
+}
+
+#[test]
+fn archive_header_values_cannot_inject_commands() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+    for args in [
+        ["--archive-name", "release\n touch injected"],
+        ["--submitter", "author\n touch injected"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&dir.0)
+            .args(args)
+            .arg("file")
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!dir.0.join("injected").exists());
+    }
+}
+
+#[test]
+fn archive_preserves_existing_files_unless_overwrite_requested() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("file"), b"new\n").unwrap();
+    fs::write(output.join("file"), b"old\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .arg("file")
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join("file")).unwrap(), b"old\n");
+    extract(&archive.stdout, &output, true);
+    assert_eq!(fs::read(output.join("file")).unwrap(), b"new\n");
+}
+
+#[test]
+fn filename_shell_metacharacters_do_not_execute_commands() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    let name = "a'$(touch injected).txt";
+    fs::write(input.join(name), b"text\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .arg(name)
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join(name)).unwrap(), b"text\n");
+    assert!(!output.join("injected").exists());
+}
+
+#[test]
+fn rejects_parent_traversal_and_missing_inputs() {
+    let dir = TestDir::new();
+    for arg in ["../outside", "missing"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&dir.0)
+            .arg(arg)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn filename_starting_with_dash_is_not_a_command_option() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("-file"), b"text\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args(["--", "-file"])
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join("-file")).unwrap(), b"text\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn extraction_refuses_preexisting_symlink_directory() {
+    use std::os::unix::fs::symlink;
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    let outside = dir.0.join("outside");
+    fs::create_dir_all(input.join("nested")).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(input.join("nested/file"), b"content\n").unwrap();
+    symlink(&outside, output.join("nested")).unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .arg("nested")
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    let mut child = Command::new("sh")
+        .current_dir(&output)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&archive.stdout)
+        .unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(!outside.join("file").exists());
+}
+
+#[test]
+fn text_beginning_with_from_uses_mail_safe_encoding() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"From someone\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .arg("file")
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    assert!(
+        !archive
+            .stdout
+            .windows(b"From someone".len())
+            .any(|s| s == b"From someone")
+    );
+}
+
+#[test]
+fn binary_option_forces_uuencoding_for_text() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"text\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-B", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output
+            .stdout
+            .windows(b"begin 600 data\n".len())
+            .any(|line| line == b"begin 600 data\n")
+    );
+}
+
+#[test]
+fn no_check_existing_archives_overwrite_without_c() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("file"), b"new\n").unwrap();
+    fs::write(output.join("file"), b"old\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args(["-x", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join("file")).unwrap(), b"new\n");
+}
+
+#[test]
+fn output_prefix_and_input_file_list_create_numbered_archive() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"text\n").unwrap();
+    fs::write(dir.0.join("list"), b"file\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-q", "-I", "list", "-o", "package"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(
+        fs::read(dir.0.join("package.01"))
+            .unwrap()
+            .starts_with(b"#!/bin/sh\n")
+    );
+}
+
+#[test]
+fn stdin_file_list_options_read_names_from_standard_input() {
+    let dir = TestDir::new();
+    let output = dir.0.join("output");
+    fs::create_dir(&output).unwrap();
+    fs::write(dir.0.join("file name"), b"content\n").unwrap();
+    for option in ["-S", "--stdin-file-list"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&dir.0)
+            .arg(option)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"file name\n")
+            .unwrap();
+        let archive = child.wait_with_output().unwrap();
+        assert!(
+            archive.status.success(),
+            "{}",
+            String::from_utf8_lossy(&archive.stderr)
+        );
+        extract(&archive.stdout, &output, true);
+        assert_eq!(fs::read(output.join("file name")).unwrap(), b"content\n");
+    }
+}
+
+#[test]
+fn force_prefix_options_preserve_text_when_extracted() {
+    let dir = TestDir::new();
+    let output = dir.0.join("output");
+    fs::create_dir(&output).unwrap();
+    fs::write(dir.0.join("file"), b"plain\nFrom sender\n").unwrap();
+    for option in ["-F", "--force-prefix"] {
+        let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&dir.0)
+            .args(["-T", option, "file"])
+            .output()
+            .unwrap();
+        assert!(
+            archive.status.success(),
+            "{}",
+            String::from_utf8_lossy(&archive.stderr)
+        );
+        assert!(
+            archive
+                .stdout
+                .windows(b"Xplain\nXFrom sender\n".len())
+                .any(|window| window == b"Xplain\nXFrom sender\n")
+        );
+        extract(&archive.stdout, &output, true);
+        assert_eq!(
+            fs::read(output.join("file")).unwrap(),
+            b"plain\nFrom sender\n"
+        );
+    }
+}
+
+#[test]
+fn force_prefix_protects_uuencoded_records() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"\0binary\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-BF", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    assert!(
+        archive
+            .stdout
+            .windows(b"Xbegin 600 data\n".len())
+            .any(|window| window == b"Xbegin 600 data\n")
+    );
+    if Command::new("uudecode").arg("--version").output().is_err() {
+        eprintln!("skipping binary shell extraction: uudecode is not installed");
+        return;
+    }
+    let output = dir.0.join("output");
+    fs::create_dir(&output).unwrap();
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join("file")).unwrap(), b"\0binary\n");
+}
+
+#[test]
+fn force_prefix_and_no_piping_reject_binary_members() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"\0binary\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-BFP", "file"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no-piping"));
+}
+
+#[test]
+fn cut_mark_options_add_a_removable_archive_preamble() {
+    let dir = TestDir::new();
+    let output = dir.0.join("output");
+    fs::create_dir(&output).unwrap();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+    for option in ["-c", "--cut-mark"] {
+        let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&dir.0)
+            .args([option, "file"])
+            .output()
+            .unwrap();
+        assert!(
+            archive.status.success(),
+            "{}",
+            String::from_utf8_lossy(&archive.stderr)
+        );
+        let script = archive
+            .stdout
+            .strip_prefix(b"---- Cut Here and feed the following to sh ----\n\n")
+            .unwrap();
+        extract(script, &output, true);
+        assert_eq!(fs::read(output.join("file")).unwrap(), b"content\n");
+    }
+}
+
+#[test]
+fn custom_here_delimiter_preserves_text_and_binary() {
+    let dir = TestDir::new();
+    let output = dir.0.join("output");
+    fs::create_dir(&output).unwrap();
+    fs::write(dir.0.join("text"), b"_my'$(touch injected)_\nplain\n").unwrap();
+    fs::write(dir.0.join("binary"), b"\0binary\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["--here-delimiter=my'$(touch injected)", "text", "binary"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    if Command::new("uudecode").arg("--version").output().is_err() {
+        eprintln!("skipping binary shell extraction: uudecode is not installed");
+        return;
+    }
+    extract(&archive.stdout, &output, false);
+    assert_eq!(
+        fs::read(output.join("text")).unwrap(),
+        b"_my'$(touch injected)_\nplain\n"
+    );
+    assert_eq!(fs::read(output.join("binary")).unwrap(), b"\0binary\n");
+    assert!(!output.join("injected").exists());
+}
+
+#[test]
+fn custom_here_delimiter_rejects_control_characters() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-d", "unsafe\ncommand", "file"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn gzip_option_compresses_and_shell_extracts_members() {
+    for tool in ["uudecode", "gzip"] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            eprintln!("skipping gzip shell extraction: {tool} is not installed");
+            return;
+        }
+    }
+    let dir = TestDir::new();
+    let output = dir.0.join("output");
+    fs::create_dir(&output).unwrap();
+    let data = b"compressible content\n".repeat(4_000);
+    fs::write(dir.0.join("file"), &data).unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-z", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    assert!(archive.stdout.len() < data.len() / 4);
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join("file")).unwrap(), data);
+}
+
+#[test]
+fn output_archive_inside_input_directory_is_rejected() {
+    let dir = TestDir::new();
+    fs::create_dir(dir.0.join("input")).unwrap();
+    fs::write(dir.0.join("input/file"), b"data\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-o", "input/output", "input"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!dir.0.join("input/output.01").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn output_prefix_does_not_follow_symlink_to_input() {
+    use std::os::unix::fs::symlink;
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"original\n").unwrap();
+    symlink("file", dir.0.join("output.01")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-o", "output", "file"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(fs::read(dir.0.join("file")).unwrap(), b"original\n");
+}
+
+#[test]
+fn text_option_preserves_non_ascii_bytes_and_long_lines() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    let mut payload = vec![b'a'; 70_000];
+    payload.extend_from_slice(b"\xff\n");
+    fs::write(input.join("file"), &payload).unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args(["-T", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    assert!(
+        !archive
+            .stdout
+            .windows(b"begin 600 data".len())
+            .any(|s| s == b"begin 600 data")
+    );
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join("file")).unwrap(), payload);
+}
+
+#[test]
+fn basename_mode_accepts_absolute_inputs_and_keeps_directory_structure() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir_all(input.join("nested")).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("nested/file"), b"content\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .arg("-f")
+        .arg(input.join("nested"))
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join("nested/file")).unwrap(), b"content\n");
+}
+
+#[test]
+fn combined_short_options_select_binary_encoding() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"text\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-qB", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    assert!(
+        archive
+            .stdout
+            .windows(b"begin 600 data".len())
+            .any(|s| s == b"begin 600 data")
+    );
+}
+
+#[test]
+fn vanilla_and_transmission_defense_flags_create_compatible_archive() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("file"), b"plain text\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args(["-V", "-mDP", "--no-character-count", "--no-i18n", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    extract(&archive.stdout, &output, false);
+    assert_eq!(fs::read(output.join("file")).unwrap(), b"plain text\n");
+}
+
+#[test]
+fn generated_archive_detects_same_length_corruption() {
+    if Command::new("md5sum").arg("--version").output().is_err() {
+        eprintln!("skipping archive checksum test: md5sum is unavailable");
+        return;
+    }
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("file"), b"hello\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .arg("file")
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    let script = String::from_utf8(archive.stdout)
+        .unwrap()
+        .replace("Xhello\n", "Xhullo\n");
+    let mut child = Command::new("sh")
+        .current_dir(&output)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(!result.status.success(), "corrupted archive was accepted");
+}
+
+#[test]
+fn generated_archive_detects_length_change_when_md5_disabled() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("file"), b"hello\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args(["-D", "file"])
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    let script = String::from_utf8(archive.stdout)
+        .unwrap()
+        .replace("Xhello\n", "Xhey\n");
+    let mut child = Command::new("sh")
+        .current_dir(&output)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(!child.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn disabling_checks_accepts_modified_archive_data() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("file"), b"hello\n").unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args(["-D", "--no-character-count", "file"])
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    let script = String::from_utf8(archive.stdout)
+        .unwrap()
+        .replace("Xhello\n", "Xbye\n");
+    extract(script.as_bytes(), &output, false);
+    assert_eq!(fs::read(output.join("file")).unwrap(), b"bye\n");
+}
+
+#[test]
+fn vanilla_rejects_binary_encoding() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"plain\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-VB", "file"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
+
+#[test]
+fn restores_file_modification_time_unless_disabled() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    let file = input.join("file");
+    fs::write(&file, b"hello\n").unwrap();
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    fs::File::open(&file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .arg("file")
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    extract(&archive.stdout, &output, false);
+    assert_eq!(
+        fs::metadata(output.join("file"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        modified
+    );
+    let no_timestamp = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args(["-m", "file"])
+        .output()
+        .unwrap();
+    assert!(no_timestamp.status.success());
+    assert!(
+        !no_timestamp
+            .stdout
+            .windows(b"sharutils-mtime".len())
+            .any(|s| s == b"sharutils-mtime")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn archives_relative_symlinks_without_following_them() {
+    use std::os::unix::fs::symlink;
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir_all(input.join("tree/sub")).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("tree/file"), b"content\n").unwrap();
+    symlink("../file", input.join("tree/sub/link")).unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .arg("tree")
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    extract(&archive.stdout, &output, false);
+    assert_eq!(
+        fs::read_link(output.join("tree/sub/link")).unwrap(),
+        PathBuf::from("../file")
+    );
+    assert_eq!(
+        fs::read(output.join("tree/sub/link")).unwrap(),
+        b"content\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlink_target_that_escapes_archive_root() {
+    use std::os::unix::fs::symlink;
+    let dir = TestDir::new();
+    symlink("../outside", dir.0.join("link")).unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .arg("link")
+        .output()
+        .unwrap();
+    assert!(!archive.status.success());
+    assert!(!archive.stderr.is_empty());
+}
+
+#[test]
+fn whole_size_limit_splits_between_files_into_independent_parts() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    let first = b"123456789\n".repeat(500);
+    let second = b"abcdefghi\n".repeat(500);
+    fs::write(input.join("a"), &first).unwrap();
+    fs::write(input.join("b"), &second).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args(["-l8", "-o", "part", "a", "b"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let part1 = fs::read(input.join("part.01")).unwrap();
+    let part2 = fs::read(input.join("part.02")).unwrap();
+    assert!(part1.len() <= 8192);
+    assert!(part2.len() <= 8192);
+    assert!(!input.join("part.03").exists());
+    extract(&part2, &output, false);
+    extract(&part1, &output, false);
+    assert_eq!(fs::read(output.join("a")).unwrap(), first);
+    assert_eq!(fs::read(output.join("b")).unwrap(), second);
+}
+
+#[test]
+fn whole_size_limit_requires_output_prefix() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("a"), b"a\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&dir.0)
+        .args(["-l8", "a"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("output"));
+}
+
+#[test]
+fn split_size_limit_splits_large_files_into_bounded_ordered_parts() {
+    if Command::new("uudecode").arg("--version").output().is_err() {
+        eprintln!("skipping binary shell extraction: uudecode is not installed");
+        return;
+    }
+    let dir = TestDir::new();
+    let source = dir.0.join("src");
+    let target = dir.0.join("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let payload: Vec<u8> = (0..35_000).map(|i| (i % 251) as u8).collect();
+    fs::write(source.join("large"), &payload).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&source)
+        .args(["-L8", "-o", "part", "large"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut parts = 0;
+    loop {
+        let path = source.join(format!("part.{:02}", parts + 1));
+        if !path.exists() {
+            break;
+        }
+        let script = fs::read(path).unwrap();
+        assert!(script.len() <= 8192);
+        extract(&script, &target, false);
+        parts += 1;
+    }
+    assert!(parts > 2);
+    assert_eq!(fs::read(target.join("large")).unwrap(), payload);
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+}
+
+#[test]
+fn split_size_limit_rejects_incompatible_or_invalid_options() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+    for args in [
+        vec!["-L8", "file"],
+        vec!["-L7", "-o", "part", "file"],
+        vec!["--split-size-limit=5M", "-o", "part", "file"],
+        vec!["-l8", "-L8", "-o", "part", "file"],
+        vec!["-V", "-L8", "-o", "part", "file"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&dir.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!output.stderr.is_empty());
+        assert!(!dir.0.join("part.01").exists());
+    }
+}
+
+#[test]
+fn gnu_unshar_extracts_split_file_parts() {
+    let version = match Command::new("unshar").arg("--version").output() {
+        Ok(version) => version,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping GNU compatibility: unshar is not installed");
+            return;
+        }
+        Err(error) => panic!("cannot run GNU unshar: {error}"),
+    };
+    if !String::from_utf8_lossy(&version.stdout)
+        .lines()
+        .any(|line| line.contains("(GNU sharutils)") && line.ends_with("4.15.2"))
+    {
+        eprintln!("skipping GNU compatibility: expected GNU sharutils 4.15.2");
+        return;
+    }
+    let dir = TestDir::new();
+    let source = dir.0.join("src");
+    let target = dir.0.join("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let mut state = 0x1234_5678u32;
+    let payload: Vec<u8> = (0..20_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .collect();
+    fs::write(source.join("large"), &payload).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&source)
+        .args(["--cut-mark", "-z", "-F", "-L8", "-o", "part", "large"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut index = 1;
+    while source.join(format!("part.{index:02}")).exists() {
+        let extracted = Command::new("unshar")
+            .current_dir(&target)
+            .arg(source.join(format!("part.{index:02}")))
+            .output()
+            .unwrap();
+        assert!(
+            extracted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&extracted.stderr)
+        );
+        index += 1;
+    }
+    assert!(index > 2);
+    assert_eq!(fs::read(target.join("large")).unwrap(), payload);
+}
+
+#[test]
+fn split_shell_rejects_a_missing_earlier_part_before_staging_the_last() {
+    if Command::new("uudecode").arg("--version").output().is_err() {
+        eprintln!("skipping binary shell extraction: uudecode is not installed");
+        return;
+    }
+    let dir = TestDir::new();
+    let source = dir.0.join("src");
+    let target = dir.0.join("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("large"), vec![b'a'; 20_000]).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&source)
+        .args(["-L8", "-o", "part", "large"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let mut parts = Vec::new();
+    let mut index = 1;
+    while source.join(format!("part.{index:02}")).exists() {
+        parts.push(source.join(format!("part.{index:02}")));
+        index += 1;
+    }
+    assert!(parts.len() > 2);
+    for path in &parts[..parts.len() - 1] {
+        assert!(
+            Command::new("sh")
+                .current_dir(&target)
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let work = fs::read_dir(&target)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::remove_file(work.join("part-0000000000000001")).unwrap();
+    let result = Command::new("sh")
+        .current_dir(&target)
+        .arg(parts.last().unwrap())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!work.join(format!("part-{:016}", parts.len())).exists());
+    assert!(!target.join("large").exists());
+}
+
+#[test]
+fn whole_size_limit_keeps_oversized_file_intact() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    let payload = b"a\n".repeat(9000);
+    fs::write(input.join("large"), &payload).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args(["--whole-size-limit=8K", "-o", "part", "large"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("does not fit"));
+    let part = fs::read(input.join("part.01")).unwrap();
+    assert!(part.len() > 8192);
+    assert!(!input.join("part.02").exists());
+    extract(&part, &output, false);
+    assert_eq!(fs::read(output.join("large")).unwrap(), payload);
+}
+
+#[test]
+fn split_directory_parts_restore_in_any_order() {
+    let dir = TestDir::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    fs::create_dir_all(input.join("tree")).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("tree/a"), b"123456789\n".repeat(500)).unwrap();
+    fs::write(input.join("tree/b"), b"abcdefghi\n".repeat(500)).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&input)
+        .args(["-l8", "-o", "part", "tree"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let first = fs::read(input.join("part.01")).unwrap();
+    let second = fs::read(input.join("part.02")).unwrap();
+    assert!(first.len() <= 8192 && second.len() <= 8192);
+    extract(&second, &output, false);
+    extract(&first, &output, false);
+    assert_eq!(
+        fs::read(output.join("tree/a")).unwrap(),
+        b"123456789\n".repeat(500)
+    );
+    assert_eq!(
+        fs::read(output.join("tree/b")).unwrap(),
+        b"abcdefghi\n".repeat(500)
+    );
+}
+
+#[test]
+fn whole_size_limit_enforces_documented_range() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("file"), b"content\n").unwrap();
+    for (limit, succeeds) in [("7", false), ("8", true), ("4M", true), ("5M", false)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_shar"))
+            .current_dir(&dir.0)
+            .arg(format!("--whole-size-limit={limit}"))
+            .args(["-o", &format!("part{limit}"), "file"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            succeeds,
+            "limit {limit}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn gnu_unshar_extracts_whole_file_parts_out_of_order() {
+    let version = match Command::new("unshar").arg("--version").output() {
+        Ok(version) => version,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping GNU compatibility: unshar is not installed");
+            return;
+        }
+        Err(error) => panic!("cannot run GNU unshar: {error}"),
+    };
+    if !String::from_utf8_lossy(&version.stdout)
+        .lines()
+        .any(|line| line.contains("(GNU sharutils)") && line.ends_with("4.15.2"))
+    {
+        eprintln!("skipping GNU compatibility: expected GNU sharutils 4.15.2");
+        return;
+    }
+    let dir = TestDir::new();
+    let source = dir.0.join("src");
+    let target = dir.0.join("dest");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(source.join("a"), b"123456789\n".repeat(500)).unwrap();
+    fs::write(source.join("b"), b"abcdefghi\n".repeat(500)).unwrap();
+    let archive = Command::new(env!("CARGO_BIN_EXE_shar"))
+        .current_dir(&source)
+        .args(["-l8", "-o", "part", "a", "b"])
+        .output()
+        .unwrap();
+    assert!(
+        archive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archive.stderr)
+    );
+    let result = Command::new("unshar")
+        .current_dir(&target)
+        .arg(source.join("part.02"))
+        .arg(source.join("part.01"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        fs::read(target.join("a")).unwrap(),
+        b"123456789\n".repeat(500)
+    );
+    assert_eq!(
+        fs::read(target.join("b")).unwrap(),
+        b"abcdefghi\n".repeat(500)
+    );
+}

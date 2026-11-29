@@ -6,6 +6,21 @@ use std::path::Path;
 /// Streaming decoder for traditional uuencode and GNU base64 archives.
 pub mod uudecode;
 
+/// Streaming MD5 checksums for GNU shell-archive compatibility.
+pub mod md5;
+
+/// UTC timestamp formatting for shell archives.
+pub mod timestamp;
+
+/// Path validation shared by archive creation and extraction.
+pub mod archive_path;
+
+/// Framing for ordered shell-archive parts.
+pub mod split_archive;
+
+/// Streaming gzip compression and decompression.
+pub mod gzip;
+
 /// Validation error for option values
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError {
