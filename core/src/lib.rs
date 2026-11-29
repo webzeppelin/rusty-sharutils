@@ -558,55 +558,117 @@ pub fn base64_encode_filename(filename: &str) -> String {
     String::from_utf8(output).unwrap_or_else(|_| filename.to_string())
 }
 
-/// Main encoding function that reads input in 45-byte chunks and outputs encoded lines.
-/// This is the core encoding loop ported from GNU uuencode.c
+const ENCODE_READ_BUFFER_SIZE: usize = 8192;
+const ENCODE_WRITE_BUFFER_SIZE: usize = 8192;
+
+/// Encodes input as classic uuencode or Base64 records.
+///
+/// Input and output are processed in bounded buffers while preserving the
+/// format's 45-byte record size.
 pub fn encode<R: std::io::Read, W: std::io::Write>(
     input: &mut R,
     output: &mut W,
     use_base64: bool,
 ) -> std::io::Result<()> {
-    let mut finishing = false;
+    let mut input_buffer = [0u8; ENCODE_READ_BUFFER_SIZE];
+    let mut pending = [0u8; 45];
+    let mut pending_len = 0;
+    let mut output_buffer = [0u8; ENCODE_WRITE_BUFFER_SIZE];
+    let mut output_len = 0;
 
     loop {
-        let mut buf = [0u8; 45];
-        let mut buf_out = [0u8; 64];
-
-        // Read up to 45 bytes from input
-        let rdct = match input.read(&mut buf) {
-            Ok(0) => break, // EOF
-            Ok(n) => n,
-            Err(e) => return Err(e),
+        let read_len = loop {
+            match input.read(&mut input_buffer) {
+                Ok(read_len) => break read_len,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    if output_len > 0 {
+                        output.write_all(&output_buffer[..output_len])?;
+                    }
+                    return Err(error);
+                }
+            }
         };
 
-        // Check if this is the last chunk
-        if rdct < 45 {
-            finishing = true;
+        if read_len == 0 {
+            if pending_len > 0 {
+                append_encoded_line(
+                    &pending[..pending_len],
+                    use_base64,
+                    &mut output_buffer,
+                    &mut output_len,
+                    output,
+                )?;
+            }
+            break;
         }
 
-        let wrct = if !use_base64 {
-            // Traditional uuencoding
-            // First character is the encoded count
-            let count_char = enc(rdct as u8);
-            output.write_all(&[count_char])?;
+        let mut position = 0;
+        if pending_len > 0 {
+            let copied = (pending.len() - pending_len).min(read_len);
+            pending[pending_len..pending_len + copied].copy_from_slice(&input_buffer[..copied]);
+            pending_len += copied;
+            position += copied;
 
-            // Encode the data block
-            uuencode_block(&buf[..rdct], &mut buf_out)
-        } else {
-            // Base64 encoding - use our base64_encode_block function
-            base64_encode_block(&buf[..rdct], &mut buf_out)
-        };
+            if pending_len == pending.len() {
+                append_encoded_line(
+                    &pending,
+                    use_base64,
+                    &mut output_buffer,
+                    &mut output_len,
+                    output,
+                )?;
+                pending_len = 0;
+            }
+        }
 
-        // Write encoded data
-        output.write_all(&buf_out[..wrct])?;
+        while position + pending.len() <= read_len {
+            append_encoded_line(
+                &input_buffer[position..position + pending.len()],
+                use_base64,
+                &mut output_buffer,
+                &mut output_len,
+                output,
+            )?;
+            position += pending.len();
+        }
 
-        // Write newline
-        output.write_all(b"\n")?;
-
-        if finishing {
-            break;
+        if position < read_len {
+            pending_len = read_len - position;
+            pending[..pending_len].copy_from_slice(&input_buffer[position..read_len]);
         }
     }
 
+    if output_len > 0 {
+        output.write_all(&output_buffer[..output_len])?;
+    }
+
+    Ok(())
+}
+
+fn append_encoded_line<W: std::io::Write>(
+    input: &[u8],
+    use_base64: bool,
+    output_buffer: &mut [u8; ENCODE_WRITE_BUFFER_SIZE],
+    output_len: &mut usize,
+    output: &mut W,
+) -> std::io::Result<()> {
+    let mut line = [0u8; 62];
+    let encoded_len = if use_base64 {
+        base64_encode_block(input, &mut line)
+    } else {
+        line[0] = enc(input.len() as u8);
+        1 + uuencode_block(input, &mut line[1..])
+    };
+    line[encoded_len] = b'\n';
+    let line_len = encoded_len + 1;
+
+    if line_len > output_buffer.len() - *output_len {
+        output.write_all(&output_buffer[..*output_len])?;
+        *output_len = 0;
+    }
+    output_buffer[*output_len..*output_len + line_len].copy_from_slice(&line[..line_len]);
+    *output_len += line_len;
     Ok(())
 }
 
@@ -1104,5 +1166,134 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct ShortReader<'a> {
+        remaining: &'a [u8],
+        max_read: usize,
+    }
+
+    impl std::io::Read for ShortReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = buffer.len().min(self.max_read).min(self.remaining.len());
+            buffer[..count].copy_from_slice(&self.remaining[..count]);
+            self.remaining = &self.remaining[count..];
+            Ok(count)
+        }
+    }
+
+    struct FailingReader<'a> {
+        remaining: &'a [u8],
+    }
+
+    impl std::io::Read for FailingReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if !self.remaining.is_empty() {
+                let count = buffer.len().min(self.remaining.len());
+                buffer[..count].copy_from_slice(&self.remaining[..count]);
+                self.remaining = &self.remaining[count..];
+                return Ok(count);
+            }
+            Err(std::io::Error::other("injected read failure"))
+        }
+    }
+
+    struct CountingWriter {
+        bytes: Vec<u8>,
+        write_calls: usize,
+    }
+
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.write_calls += 1;
+            self.bytes.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn encode_preserves_data_across_short_reads() {
+        let input = (0..=255).cycle().take(4097).collect::<Vec<_>>();
+
+        for use_base64 in [false, true] {
+            let mut short_read_output = Vec::new();
+            encode(
+                &mut ShortReader {
+                    remaining: &input,
+                    max_read: 7,
+                },
+                &mut short_read_output,
+                use_base64,
+            )
+            .unwrap();
+
+            let mut regular_output = Vec::new();
+            encode(&mut input.as_slice(), &mut regular_output, use_base64).unwrap();
+
+            assert_eq!(short_read_output, regular_output);
+        }
+    }
+
+    #[test]
+    fn encode_writes_buffered_records_before_returning_a_read_error() {
+        let input = [b'x'; 45];
+        let mut output = Vec::new();
+
+        let error =
+            encode(&mut FailingReader { remaining: &input }, &mut output, false).unwrap_err();
+
+        let mut expected = Vec::new();
+        encode(&mut input.as_slice(), &mut expected, false).unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn encode_batches_writes_for_large_inputs() {
+        let input = (0..=255).cycle().take(20_000).collect::<Vec<_>>();
+
+        for use_base64 in [false, true] {
+            let mut output = CountingWriter {
+                bytes: Vec::new(),
+                write_calls: 0,
+            };
+            encode(&mut input.as_slice(), &mut output, use_base64).unwrap();
+
+            let mut expected = Vec::new();
+            encode(&mut input.as_slice(), &mut expected, use_base64).unwrap();
+
+            assert_eq!(output.bytes, expected);
+            assert!(
+                output.write_calls < input.len() / 45,
+                "expected batched writes for {use_base64} format, got {} for {} bytes",
+                output.write_calls,
+                input.len()
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_classic_records_with_one_write_per_line() {
+        let input = (0..=255).cycle().take(451).collect::<Vec<_>>();
+        let mut encoded = Vec::new();
+        write_uuencode_header(&mut encoded, 0o644, "payload.bin", false, false).unwrap();
+        encode(&mut input.as_slice(), &mut encoded, false).unwrap();
+        write_uuencode_trailer(&mut encoded, false).unwrap();
+
+        let mut reader = std::io::Cursor::new(encoded);
+        let header = uudecode::read_header(&mut reader).unwrap();
+        let mut output = CountingWriter {
+            bytes: Vec::new(),
+            write_calls: 0,
+        };
+        uudecode::decode_body(&mut reader, &header, &mut output).unwrap();
+
+        assert_eq!(output.bytes, input);
+        assert_eq!(output.write_calls, input.len().div_ceil(45));
     }
 }

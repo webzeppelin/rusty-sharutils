@@ -88,9 +88,13 @@ pub fn decode_body<R: BufRead, W: Write>(
 }
 
 fn decode_uu_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> io::Result<()> {
+    let mut line = Vec::new();
+    let mut decoded_line = [0u8; 45];
+
     loop {
-        let line = read_body_line(reader)?
-            .ok_or_else(|| invalid_data("unexpected end of classic uuencode body"))?;
+        if !read_body_line_into(reader, &mut line)? {
+            return Err(invalid_data("unexpected end of classic uuencode body"));
+        }
         let count =
             line.first()
                 .copied()
@@ -98,9 +102,7 @@ fn decode_uu_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> io::R
                 .ok_or_else(|| invalid_data("empty classic uuencode line"))? as usize;
 
         if count == 0 {
-            let terminator = read_body_line(reader)?
-                .ok_or_else(|| invalid_data("missing classic uuencode end line"))?;
-            if terminator != b"end" {
+            if !read_body_line_into(reader, &mut line)? || line != b"end" {
                 return Err(invalid_data("missing classic uuencode end line"));
             }
             return Ok(());
@@ -115,6 +117,7 @@ fn decode_uu_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> io::R
         }
 
         let mut remaining = count;
+        let mut decoded_len = 0;
         for quartet in line[1..encoded_len + 1].chunks_exact(4) {
             let a = decode_uu_character(quartet[0]) as u16;
             let b = decode_uu_character(quartet[1]) as u16;
@@ -126,19 +129,25 @@ fn decode_uu_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> io::R
                 ((c << 6) | d) as u8,
             ];
             let bytes_to_write = remaining.min(3);
-            output.write_all(&decoded[..bytes_to_write])?;
+            decoded_line[decoded_len..decoded_len + bytes_to_write]
+                .copy_from_slice(&decoded[..bytes_to_write]);
+            decoded_len += bytes_to_write;
             remaining -= bytes_to_write;
         }
+        output.write_all(&decoded_line[..decoded_len])?;
     }
 }
 
 fn decode_base64_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> io::Result<()> {
     let mut pending = Vec::new();
+    let mut line = Vec::new();
+    let mut decoded = Vec::new();
     let mut padded = false;
 
     loop {
-        let line = read_body_line(reader)?
-            .ok_or_else(|| invalid_data("unexpected end of base64 uuencode body"))?;
+        if !read_body_line_into(reader, &mut line)? {
+            return Err(invalid_data("unexpected end of base64 uuencode body"));
+        }
         if line.starts_with(b"====") {
             if pending.is_empty() {
                 return Ok(());
@@ -152,7 +161,7 @@ fn decode_base64_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> i
         pending.extend_from_slice(&line);
         let complete_len = pending.len() / 4 * 4;
         if complete_len > 0 {
-            let decoded = decode_base64(&pending[..complete_len])?;
+            decode_base64_into(&pending[..complete_len], &mut decoded)?;
             padded = pending[..complete_len]
                 .chunks_exact(4)
                 .last()
@@ -163,10 +172,10 @@ fn decode_base64_body<R: BufRead, W: Write>(reader: &mut R, output: &mut W) -> i
     }
 }
 
-fn read_body_line<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    if reader.read_until(b'\n', &mut line)? == 0 {
-        return Ok(None);
+fn read_body_line_into<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    if reader.read_until(b'\n', line)? == 0 {
+        return Ok(false);
     }
     if line.last() == Some(&b'\n') {
         line.pop();
@@ -174,7 +183,7 @@ fn read_body_line<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     if line.last() == Some(&b'\r') {
         line.pop();
     }
-    Ok(Some(line))
+    Ok(true)
 }
 
 fn decode_uu_character(byte: u8) -> u8 {
@@ -237,11 +246,17 @@ fn parse_header(line: &[u8]) -> io::Result<Header> {
 }
 
 fn decode_base64(input: &[u8]) -> io::Result<Vec<u8>> {
+    let mut output = Vec::with_capacity(input.len() / 4 * 3);
+    decode_base64_into(input, &mut output)?;
+    Ok(output)
+}
+
+fn decode_base64_into(input: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
+    output.clear();
     if !input.chunks_exact(4).remainder().is_empty() {
         return Err(invalid_data("incomplete base64 quartet"));
     }
 
-    let mut output = Vec::with_capacity(input.len() / 4 * 3);
     for (index, quartet) in input.chunks_exact(4).enumerate() {
         let last = index + 1 == input.len() / 4;
         let a = base64_value(quartet[0]).ok_or_else(|| invalid_data("invalid base64 data"))?;
@@ -266,7 +281,7 @@ fn decode_base64(input: &[u8]) -> io::Result<Vec<u8>> {
             }
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 fn base64_value(byte: u8) -> Option<u8> {

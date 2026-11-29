@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::process;
 
@@ -148,14 +148,19 @@ fn decode_input<R: BufRead>(
     let output_name = output_override.unwrap_or_else(|| OsStr::new(&header.filename));
     if output_name == OsStr::new("-") || output_name == OsStr::new("/dev/stdout") {
         let stdout = io::stdout();
-        let mut output = stdout.lock();
-        decode_body(reader, &header, &mut output)?;
-        output.flush()
+        let mut output = BufWriter::new(stdout.lock());
+        let decode_result = decode_body(reader, &header, &mut output);
+        let flush_result = output.flush();
+        decode_result?;
+        flush_result
     } else {
-        let mut output = File::create(Path::new(output_name))?;
-        apply_mode(&output, &header, output_name, ignore_chmod)?;
-        decode_body(reader, &header, &mut output)?;
-        output.flush()
+        let output_file = File::create(Path::new(output_name))?;
+        apply_mode(&output_file, &header, output_name, ignore_chmod)?;
+        let mut output = BufWriter::new(output_file);
+        let decode_result = decode_body(reader, &header, &mut output);
+        let flush_result = output.flush();
+        decode_result?;
+        flush_result
     }
 }
 
